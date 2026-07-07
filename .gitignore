@@ -1,0 +1,16 @@
+# User config (contains secrets)
+config.yaml
+
+# Build output
+barks
+/tmp/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
