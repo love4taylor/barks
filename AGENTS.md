@@ -263,6 +263,14 @@ config validation rather than silently changing the requested route.
   artifacts.
 - Do not push directly to `main` or `master`; use a branch and pull request
   when publication is requested.
+- For agent-created branches, continue through PR creation, checks and review
+  inspection, merge, and local default-branch synchronization unless the user
+  asks to stop earlier.
+- Default to squash merge after required checks pass and all review threads
+  are resolved.
+- Use a merge commit only when preserving multiple atomic commits, commit
+  signatures, or branch topology is intentional.
+- Never use rebase merge unless explicitly requested.
 - Force-push only with `--force-with-lease`.
-- Never squash, merge, amend, or resolve review threads unless explicitly
+- Do not amend published commits or resolve review threads unless explicitly
   requested.
