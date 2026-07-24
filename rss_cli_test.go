@@ -114,12 +114,58 @@ func TestRSSCLIImportExport(t *testing.T) {
 }
 
 func TestParseRootArgs(t *testing.T) {
-	configPath, args, err := parseRootArgs([]string{"-config", "/tmp/custom.yaml", "rss", "list"})
+	configPath, args, help, err := parseRootArgs([]string{"--config", "/tmp/custom.yaml", "rss", "list"})
 	if err != nil {
 		t.Fatalf("parseRootArgs: %v", err)
 	}
-	if configPath != "/tmp/custom.yaml" || strings.Join(args, " ") != "rss list" {
-		t.Fatalf("parseRootArgs = %q, %#v", configPath, args)
+	if configPath != "/tmp/custom.yaml" || strings.Join(args, " ") != "rss list" || help {
+		t.Fatalf("parseRootArgs = %q, %#v, help=%v", configPath, args, help)
+	}
+}
+
+func TestCLIHelpWithoutConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "root", args: []string{"--help"}, want: "Usage:\n  barks [--config <path>]"},
+		{name: "rss", args: []string{"rss", "--help"}, want: "rss <command> [options]"},
+		{name: "rss add", args: []string{"rss", "add", "--help"}, want: "--title <title>"},
+		{name: "rss list", args: []string{"rss", "list", "--help"}, want: "rss list"},
+		{name: "rss del", args: []string{"rss", "del", "--help"}, want: "rss del <id>"},
+		{name: "rss import", args: []string{"rss", "import", "--help"}, want: "rss import <file.opml>"},
+		{name: "rss export", args: []string{"rss", "export", "--help"}, want: "rss export <file.opml|->"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(test.args, &stdout, &stderr); code != 0 {
+				t.Fatalf("run exit code = %d, stderr = %q", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), test.want) {
+				t.Fatalf("help output = %q, want %q", stdout.String(), test.want)
+			}
+		})
+	}
+}
+
+func TestCLIRejectsSingleDashLongOptions(t *testing.T) {
+	tests := [][]string{
+		{"-config", "/tmp/config.yaml"},
+		{"-h"},
+		{"rss", "add", "-title", "Example", "https://example.com/feed.xml"},
+		{"rss", "-help"},
+	}
+	for _, args := range tests {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Fatalf("run(%v) exit code = %d, stderr = %q", args, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "single-dash option") || !strings.Contains(stderr.String(), "use \"--") {
+			t.Fatalf("run(%v) stderr = %q", args, stderr.String())
+		}
 	}
 }
 

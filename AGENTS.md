@@ -56,6 +56,7 @@ waits before the main goroutine exits.
 | `sources/rss.go` | RSS/Atom polling, parsing, deduplication |
 | `internal/bark/` | Bark HTTP client and encryption |
 | `internal/config/` | YAML loading, defaults, validation |
+| `internal/logging/` | Structured `log/slog` configuration and source helpers |
 | `internal/store/` | SQLite key/value state and RSS subscriptions |
 | `internal/opml/` | OPML import/export |
 | `internal/proxy/` | Per-source proxy transports |
@@ -166,12 +167,20 @@ rewrite migration behavior merely to simplify a test.
 ### RSS/Atom
 
 - SQLite is authoritative for subscriptions; OPML is import/export only.
+- Long CLI options require `--`; preserve the standalone `rss export -`
+  stdout destination.
 - `rss add` accepts an optional title. Missing titles remain automatic and
   are refreshed from feed metadata.
 - CLI titles, OPML titles, and migrated legacy titles are user-controlled and
   must not be overwritten by feed metadata.
 - Preserve ETag and Last-Modified conditional requests and `304 Not Modified`
   handling.
+- Persist each feed's adaptive interval, next-fetch time, and consecutive
+  failure count in its existing JSON state. New entries reset to the minimum;
+  unchanged feeds and failures back off to `max_interval`.
+- Honor `Cache-Control`, `Expires`, and `Retry-After` when they extend the
+  local schedule, capped at seven days. Do not delay delivery retries merely
+  because the feed itself is not due.
 - Keep response-size, text-length, concurrency, and seen-entry bounds.
 - Subscription mutations must increment the SQLite revision so a running
   daemon notices committed changes without restart.
@@ -228,7 +237,9 @@ config validation rather than silently changing the requested route.
 - Use descriptive names; avoid one-letter identifiers outside conventional
   short loops.
 - Wrap errors with operation context using `fmt.Errorf("operation: %w", err)`.
-- Use bracket-prefixed logs such as `log.Printf("[rss] ...")`.
+- Use `internal/logging` for structured `log/slog` output. Put the source in
+  the `source` attribute and use stable key/value attributes instead of text
+  prefixes or interpolated details.
 - Pass `context.Context` through blocking network and wait operations.
 - Keep comments focused on contracts or non-obvious reasoning.
 - Do not edit generated files, `vendor/`, or external dependency trees.

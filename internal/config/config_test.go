@@ -34,6 +34,29 @@ sources:
 	if cfg.Sources.RSS.Interval != 300 {
 		t.Errorf("default RSS interval: got %d, want 300", cfg.Sources.RSS.Interval)
 	}
+	if cfg.Sources.RSS.MaxInterval != 21600 {
+		t.Errorf("default RSS max interval: got %d, want 21600", cfg.Sources.RSS.MaxInterval)
+	}
+}
+
+func TestValidationRSSMaxInterval(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.yaml")
+	content := `
+bark:
+  key: "testkey"
+sources:
+  rss:
+    enabled: true
+    interval: 600
+    max_interval: 300
+`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load returned nil error")
+	}
 }
 
 func TestValidationRSSProxy(t *testing.T) {

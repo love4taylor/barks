@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"barks/internal/config"
+	"barks/internal/logging"
 	proxypkg "barks/internal/proxy"
 	"barks/internal/store"
 )
@@ -62,7 +62,7 @@ func NewV2EXSource(cfg config.V2EXConfig, st *store.Store) *V2EXSource {
 		var err error
 		transport, err = proxypkg.NewTransport(*cfg.Proxy)
 		if err != nil {
-			log.Printf("[v2ex] Failed to configure proxy, using direct connection: %v", err)
+			logging.Warn("v2ex", "proxy configuration failed; using direct connection", "error", err)
 		}
 	}
 
@@ -125,7 +125,7 @@ func (s *V2EXSource) Fetch(ctx context.Context) ([]Notification, error) {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				log.Printf("[v2ex] Initial token check failed; will retry: %v", err)
+				logging.Warn("v2ex", "initial token check failed; will retry", "error", err)
 			}
 		}
 	}
@@ -136,7 +136,7 @@ func (s *V2EXSource) Fetch(ctx context.Context) ([]Notification, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		log.Printf("[v2ex] Token renewal check failed: %v", err)
+		logging.Warn("v2ex", "token renewal check failed", "error", err)
 	}
 
 	token = s.getToken()
@@ -176,8 +176,9 @@ func (s *V2EXSource) Fetch(ctx context.Context) ([]Notification, error) {
 			}
 		}
 		if len(notifs) > 0 {
-			log.Printf("[v2ex] Cold start: skipping %d historical notifications, high-water mark set to %d",
-				len(notifs), maxID)
+			logging.Info("v2ex", "cold start initialized",
+				"historical_notifications_skipped", len(notifs),
+				"last_id", maxID)
 		}
 	} else {
 		for _, n := range notifs {
@@ -309,7 +310,7 @@ func tokenFingerprint(token string) string {
 func (s *V2EXSource) loadStoredToken() {
 	var st storedTokenState
 	if err := s.store.GetJSON("v2ex", "token", &st); err != nil {
-		log.Printf("[v2ex] Failed to load stored token: %v", err)
+		logging.Warn("v2ex", "stored token state could not be loaded", "error", err)
 		return
 	}
 	s.mu.Lock()
@@ -319,7 +320,7 @@ func (s *V2EXSource) loadStoredToken() {
 		return
 	}
 	if st.ConfiguredTokenHash != "" && st.ConfiguredTokenHash != tokenFingerprint(s.cfg.Token) {
-		log.Printf("[v2ex] Configured token changed; ignoring stored renewed token")
+		logging.Info("v2ex", "configured token changed; ignoring stored renewed token")
 		return
 	}
 
@@ -331,12 +332,14 @@ func (s *V2EXSource) loadStoredToken() {
 	s.tokenChecked = st.Scope != "" && st.Created > 0 && st.ExpiresIn > 0
 	s.mu.Unlock()
 
-	log.Printf("[v2ex] Loaded stored token: scope=%s, created=%d, expires_in=%ds",
-		st.Scope, st.Created, st.ExpiresIn)
+	logging.Info("v2ex", "stored token loaded",
+		"scope", st.Scope,
+		"created", time.Unix(st.Created, 0),
+		"expires_in", time.Duration(st.ExpiresIn)*time.Second)
 
 	// Warn if stored token is regular
 	if st.Scope == "regular" {
-		log.Printf("[v2ex] WARNING: Stored token is 'regular' scope — cannot auto-renew.")
+		logging.Warn("v2ex", "stored token cannot be renewed automatically", "scope", st.Scope)
 		s.mu.Lock()
 		s.warnedRegular = true
 		s.mu.Unlock()
@@ -370,15 +373,18 @@ func (s *V2EXSource) checkToken(ctx context.Context, token string) error {
 		Scope:               info.Scope,
 	}
 	if err := s.store.SetJSON("v2ex", "token", tokenData); err != nil {
-		log.Printf("[v2ex] Failed to persist token state: %v", err)
+		logging.Warn("v2ex", "token state could not be persisted", "error", err)
 	}
 
-	log.Printf("[v2ex] Token scope=%s, created=%d, expires_in=%ds, good_for=%d days",
-		info.Scope, info.Created, info.Expiration, info.GoodForDays)
+	logging.Info("v2ex", "token checked",
+		"scope", info.Scope,
+		"created", time.Unix(info.Created, 0),
+		"expires_in", time.Duration(info.Expiration)*time.Second,
+		"good_for_days", info.GoodForDays)
 
 	if info.Scope == "regular" {
-		log.Printf("[v2ex] WARNING: Token scope is 'regular', not 'everything'. " +
-			"Automatic token renewal is disabled. Please replace with an 'everything' token.")
+		logging.Warn("v2ex", "automatic token renewal is disabled; replace with an everything-scope token",
+			"scope", info.Scope)
 	}
 	return nil
 }
@@ -397,7 +403,7 @@ func (s *V2EXSource) renewTokenIfNeeded(ctx context.Context, token string) error
 	}
 	if scope == "regular" {
 		if !warned {
-			log.Printf("[v2ex] Token is 'regular' scope — cannot auto-renew.")
+			logging.Warn("v2ex", "token cannot be renewed automatically", "scope", scope)
 			s.mu.Lock()
 			s.warnedRegular = true
 			s.mu.Unlock()
@@ -412,8 +418,9 @@ func (s *V2EXSource) renewTokenIfNeeded(ctx context.Context, token string) error
 		return nil
 	}
 
-	log.Printf("[v2ex] Token expires in %v (at %s), renewing...",
-		remaining.Round(time.Hour), expiryTime.Format(time.RFC3339))
+	logging.Info("v2ex", "token renewal started",
+		"remaining", remaining.Round(time.Hour),
+		"expires_at", expiryTime)
 
 	// Create new token with the maximum lifetime (180 days), not the old token's remaining time
 	newToken, err := s.createToken(ctx, token, "everything", tokenMaxLifetime)
@@ -421,7 +428,7 @@ func (s *V2EXSource) renewTokenIfNeeded(ctx context.Context, token string) error
 		return fmt.Errorf("create new token: %w", err)
 	}
 
-	log.Printf("[v2ex] New token created successfully")
+	logging.Info("v2ex", "new token created")
 
 	s.setToken(newToken)
 	pendingToken := storedTokenState{
@@ -429,7 +436,7 @@ func (s *V2EXSource) renewTokenIfNeeded(ctx context.Context, token string) error
 		ConfiguredTokenHash: tokenFingerprint(s.cfg.Token),
 	}
 	if err := s.store.SetJSON("v2ex", "token", pendingToken); err != nil {
-		log.Printf("[v2ex] Failed to persist newly created token: %v", err)
+		logging.Warn("v2ex", "new token could not be persisted", "error", err)
 	}
 
 	if err := s.checkToken(ctx, newToken); err != nil {
@@ -581,8 +588,10 @@ func (s *V2EXSource) adjustInterval(rl rateLimitInfo) {
 	switch {
 	case rl.Remaining <= 5:
 		newInterval := resetIn
-		log.Printf("[v2ex] Rate limit critical (remaining=%d/%d), waiting %v until reset",
-			rl.Remaining, rl.Limit, newInterval.Round(time.Second))
+		logging.Warn("v2ex", "rate limit critical",
+			"remaining", rl.Remaining,
+			"limit", rl.Limit,
+			"next_poll", newInterval.Round(time.Second))
 		s.setInterval(newInterval)
 
 	case float64(rl.Remaining) <= float64(rl.Limit)*0.3:
@@ -590,8 +599,10 @@ func (s *V2EXSource) adjustInterval(rl rateLimitInfo) {
 		if newInterval < defaultInterval {
 			newInterval = defaultInterval
 		}
-		log.Printf("[v2ex] Rate limit low (remaining=%d/%d), adjusted interval to %v",
-			rl.Remaining, rl.Limit, newInterval.Round(time.Second))
+		logging.Warn("v2ex", "rate limit low",
+			"remaining", rl.Remaining,
+			"limit", rl.Limit,
+			"next_poll", newInterval.Round(time.Second))
 		s.setInterval(newInterval)
 
 	default:

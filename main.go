@@ -3,7 +3,8 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"barks/internal/bark"
 	"barks/internal/config"
+	"barks/internal/logging"
 	"barks/internal/store"
 	"barks/sources"
 )
@@ -22,43 +24,69 @@ type barkPusher interface {
 }
 
 func main() {
-	log.SetFlags(0)
-	configPath, commandArgs, err := parseRootArgs(os.Args[1:])
+	logging.Configure(os.Stderr)
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	configPath, commandArgs, help, err := parseRootArgs(args)
 	if err != nil {
-		log.Fatal(err)
+		_, _ = fmt.Fprintf(stderr, "error: %v\n\n", err)
+		_ = writeRootHelp(stderr)
+		return 2
+	}
+	if help {
+		if err := writeRootHelp(stdout); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: write help: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 	if len(commandArgs) > 0 {
 		if commandArgs[0] != "rss" {
-			log.Fatalf("unknown command %q", commandArgs[0])
+			_, _ = fmt.Fprintf(stderr, "error: unknown command %q\n\n", commandArgs[0])
+			_ = writeRootHelp(stderr)
+			return 2
 		}
-		if err := runRSSCommand(configPath, commandArgs[1:], os.Stdout); err != nil {
-			log.Fatal(err)
+		if err := runRSSCommand(configPath, commandArgs[1:], stdout); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			var usageErr *cliUsageError
+			if errors.As(err, &usageErr) {
+				return 2
+			}
+			return 1
 		}
-		return
+		return 0
 	}
 
-	runDaemon(configPath)
+	if err := runDaemon(configPath); err != nil {
+		logging.Error("barks", "daemon stopped", "error", err)
+		return 1
+	}
+	return 0
 }
 
-func runDaemon(configPath string) {
-
-	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
-	log.Println("[barks] Starting...")
+func runDaemon(configPath string) error {
+	logging.Info("barks", "daemon starting", "config", configPath)
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 
 	st, err := store.New(filepath.Join(cfg.StateDir, "barks.db"))
 	if err != nil {
-		log.Fatalf("Failed to initialize state store: %v", err)
+		return fmt.Errorf("initialize state store: %w", err)
 	}
-	defer st.Close()
+	defer func() {
+		if err := st.Close(); err != nil {
+			logging.Warn("barks", "failed to close state store", "error", err)
+		}
+	}()
 
 	barkClient, err := bark.NewClient(cfg.Bark)
 	if err != nil {
-		log.Fatalf("Failed to initialize Bark client: %v", err)
+		return fmt.Errorf("initialize Bark client: %w", err)
 	}
 
 	var srcList []sources.Source
@@ -66,17 +94,19 @@ func runDaemon(configPath string) {
 	if cfg.Sources.V2EX.Enabled {
 		v2exSrc := sources.NewV2EXSource(cfg.Sources.V2EX, st)
 		srcList = append(srcList, v2exSrc)
-		log.Printf("[barks] V2EX source enabled, default interval=%ds",
-			cfg.Sources.V2EX.Interval)
+		logging.Info("barks", "source enabled", "name", "v2ex", "interval", time.Duration(cfg.Sources.V2EX.Interval)*time.Second)
 	}
 	if cfg.Sources.RSS.Enabled {
 		rssSrc := sources.NewRSSSource(cfg.Sources.RSS, st)
 		srcList = append(srcList, rssSrc)
-		log.Printf("[barks] RSS source enabled, interval=%ds", cfg.Sources.RSS.Interval)
+		logging.Info("barks", "source enabled",
+			"name", "rss",
+			"minimum_interval", time.Duration(cfg.Sources.RSS.Interval)*time.Second,
+			"maximum_interval", time.Duration(cfg.Sources.RSS.MaxInterval)*time.Second)
 	}
 
 	if len(srcList) == 0 {
-		log.Fatal("[barks] No sources enabled. Check your config.yaml.")
+		return fmt.Errorf("no sources enabled")
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -91,20 +121,21 @@ func runDaemon(configPath string) {
 		go runSource(ctx, src, barkClient, &wg)
 	}
 
-	log.Println("[barks] All sources started. Waiting for signals...")
+	logging.Info("barks", "all sources started", "count", len(srcList))
 
 	sig := <-sigCh
-	log.Printf("[barks] Received signal %v, shutting down...", sig)
+	logging.Info("barks", "shutdown requested", "signal", sig)
 	cancel()
 	wg.Wait()
-	log.Println("[barks] Shutdown complete.")
+	logging.Info("barks", "shutdown complete")
+	return nil
 }
 
 func runSource(ctx context.Context, src sources.Source, barkCli barkPusher, wg *sync.WaitGroup) {
 	defer wg.Done()
 	name := src.Name()
-	defer log.Printf("[%s] Source stopped", name)
-	log.Printf("[%s] Source started", name)
+	defer logging.Info(name, "source stopped")
+	logging.Info(name, "source started")
 
 	for {
 		if ctx.Err() != nil {
@@ -116,24 +147,24 @@ func runSource(ctx context.Context, src sources.Source, barkCli barkPusher, wg *
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				return
 			}
-			log.Printf("[%s] Fetch error: %v", name, err)
+			logging.Error(name, "fetch failed", "error", err)
 		} else if len(notifications) > 0 {
-			log.Printf("[%s] Fetched %d new notification(s)", name, len(notifications))
+			logging.Info(name, "notifications fetched", "count", len(notifications))
 			for _, n := range notifications {
 				if err := pushWithRetry(ctx, barkCli, n); err != nil {
 					if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 						return
 					}
-					log.Printf("[%s] Bark push failed after retries: %v", name, err)
+					logging.Error(name, "Bark push failed", "attempts", 3, "error", err)
 					break
 				}
 				if acknowledger, ok := src.(sources.DeliveryAcknowledger); ok {
 					if err := acknowledger.Acknowledge(n); err != nil {
-						log.Printf("[%s] Failed to acknowledge delivered notification: %v", name, err)
+						logging.Error(name, "delivery acknowledgement failed", "error", err)
 						break
 					}
 				}
-				log.Printf("[%s] Pushed: %s", name, n.Subtitle)
+				logging.Info(name, "notification pushed", "subtitle", n.Subtitle)
 				if err := waitContext(ctx, 200*time.Millisecond); err != nil {
 					return
 				}

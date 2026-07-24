@@ -47,7 +47,9 @@ sources:
   # `rss add` does not require --title; feed metadata is detected automatically.
   rss:
     enabled: false
-    interval: 300         # Polling interval in seconds
+    interval: 300         # Minimum polling interval in seconds
+    max_interval: 21600   # Maximum adaptive interval (6 hours)
+                          # Set equal to interval to disable local backoff.
 
     # Optional: per-source SOCKS/HTTP proxy
     # proxy:

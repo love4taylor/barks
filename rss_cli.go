@@ -20,17 +20,73 @@ import (
 
 const maxOPMLBytes = 8 << 20
 
-func parseRootArgs(args []string) (string, []string, error) {
+type cliUsageError struct {
+	err error
+}
+
+func (err *cliUsageError) Error() string { return err.err.Error() }
+
+func (err *cliUsageError) Unwrap() error { return err.err }
+
+func usageErrorf(format string, args ...any) error {
+	return &cliUsageError{err: fmt.Errorf(format, args...)}
+}
+
+func parseRootArgs(args []string) (string, []string, bool, error) {
+	if err := rejectSingleDashOptions(args); err != nil {
+		return "", nil, false, err
+	}
 	flags := flag.NewFlagSet("barks", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	configPath := flags.String("config", "config.yaml", "path to config file")
+	help := flags.Bool("help", false, "show help")
 	if err := flags.Parse(args); err != nil {
-		return "", nil, err
+		return "", nil, false, usageErrorf("%v", err)
 	}
-	return *configPath, flags.Args(), nil
+	return *configPath, flags.Args(), *help, nil
+}
+
+func rejectSingleDashOptions(args []string) error {
+	for _, argument := range args {
+		if argument == "--" {
+			break
+		}
+		if len(argument) < 2 || argument[0] != '-' || argument[1] == '-' || argument == "-" {
+			continue
+		}
+		if (argument[1] >= 'a' && argument[1] <= 'z') || (argument[1] >= 'A' && argument[1] <= 'Z') {
+			suggestion := "-" + argument
+			if argument == "-h" {
+				suggestion = "--help"
+			}
+			return usageErrorf("single-dash option %q is not supported; use %q", argument, suggestion)
+		}
+	}
+	return nil
+}
+
+func writeRootHelp(output io.Writer) error {
+	_, err := fmt.Fprint(output, `Usage:
+  barks [--config <path>]
+  barks [--config <path>] rss <command> [options]
+
+Options:
+  --config <path>  Configuration file (default: config.yaml)
+  --help           Show this help
+
+Commands:
+  rss              Manage RSS/Atom subscriptions
+
+Run "barks rss --help" for RSS command help.
+`)
+	return err
 }
 
 func runRSSCommand(configPath string, args []string, output io.Writer) error {
+	handled, err := preflightRSSCommand(args, output)
+	if handled || err != nil {
+		return err
+	}
 	stateDir, err := config.LoadStateDir(configPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -45,8 +101,9 @@ func runRSSCommand(configPath string, args []string, output io.Writer) error {
 }
 
 func executeRSSCommand(stateStore *store.Store, args []string, output io.Writer) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: barks [-config path] rss <list|add|del|import|export>")
+	handled, err := preflightRSSCommand(args, output)
+	if handled || err != nil {
+		return err
 	}
 
 	switch args[0] {
@@ -60,14 +117,111 @@ func executeRSSCommand(stateStore *store.Store, args []string, output io.Writer)
 		return rssImportCommand(stateStore, args[1:], output)
 	case "export":
 		return rssExportCommand(stateStore, args[1:], output)
-	default:
-		return fmt.Errorf("unknown rss command %q", args[0])
 	}
+	return nil
+}
+
+func preflightRSSCommand(args []string, output io.Writer) (bool, error) {
+	if err := rejectSingleDashOptions(args); err != nil {
+		return true, err
+	}
+	if len(args) == 0 {
+		return true, writeRSSHelp(output)
+	}
+	if args[0] == "--help" {
+		if len(args) != 1 {
+			return true, usageErrorf("usage: barks [--config <path>] rss --help")
+		}
+		return true, writeRSSHelp(output)
+	}
+
+	validCommand := false
+	for _, command := range []string{"list", "add", "del", "import", "export"} {
+		if args[0] == command {
+			validCommand = true
+			break
+		}
+	}
+	if !validCommand {
+		return true, usageErrorf("unknown rss command %q; run \"barks rss --help\"", args[0])
+	}
+	for _, argument := range args[1:] {
+		if argument == "--" {
+			break
+		}
+		if argument == "--help" {
+			return true, writeRSSCommandHelp(output, args[0])
+		}
+	}
+	return false, nil
+}
+
+func writeRSSHelp(output io.Writer) error {
+	_, err := fmt.Fprint(output, `Usage:
+  barks [--config <path>] rss <command> [options]
+
+Commands:
+  list     List subscriptions
+  add      Add a subscription
+  del      Delete a subscription by ID
+  import   Import subscriptions from OPML
+  export   Export subscriptions to OPML
+
+Run "barks rss <command> --help" for command-specific help.
+`)
+	return err
+}
+
+func writeRSSCommandHelp(output io.Writer, command string) error {
+	var help string
+	switch command {
+	case "list":
+		help = "Usage:\n  barks [--config <path>] rss list\n"
+	case "add":
+		help = `Usage:
+  barks [--config <path>] rss add [options] <feed-url>
+
+Options:
+  --title <title>      Subscription title; detected automatically when omitted
+  --site-url <url>     Website URL
+  --folder <path>      Slash-separated OPML folder path
+  --help               Show this help
+`
+	case "del":
+		help = "Usage:\n  barks [--config <path>] rss del <id>\n"
+	case "import":
+		help = "Usage:\n  barks [--config <path>] rss import <file.opml>\n"
+	case "export":
+		help = "Usage:\n  barks [--config <path>] rss export <file.opml|->\n"
+	default:
+		return usageErrorf("unknown rss command %q", command)
+	}
+	_, err := io.WriteString(output, help)
+	return err
+}
+
+func parseCommandArgs(name string, args []string, configure func(*flag.FlagSet)) ([]string, error) {
+	if err := rejectSingleDashOptions(args); err != nil {
+		return nil, err
+	}
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	if configure != nil {
+		configure(flags)
+	}
+	if err := flags.Parse(args); err != nil {
+		return nil, usageErrorf("%v", err)
+	}
+	return flags.Args(), nil
 }
 
 func rssListCommand(stateStore *store.Store, args []string, output io.Writer) error {
-	if len(args) != 0 {
-		return fmt.Errorf("usage: barks rss list")
+	positional, err := parseCommandArgs("rss list", args, nil)
+	if err != nil {
+		return err
+	}
+	if len(positional) != 0 {
+		return usageErrorf("usage: barks [--config <path>] rss list")
 	}
 	subscriptions, err := stateStore.ListRSSSubscriptions()
 	if err != nil {
@@ -93,37 +247,38 @@ func rssListCommand(stateStore *store.Store, args []string, output io.Writer) er
 }
 
 func rssAddCommand(stateStore *store.Store, args []string, output io.Writer) error {
-	flags := flag.NewFlagSet("rss add", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	title := flags.String("title", "", "subscription title")
-	siteURL := flags.String("site-url", "", "website URL")
-	folder := flags.String("folder", "", "slash-separated OPML folder path")
-	if err := flags.Parse(args); err != nil {
+	var title, siteURL, folder string
+	positional, err := parseCommandArgs("rss add", args, func(flags *flag.FlagSet) {
+		flags.StringVar(&title, "title", "", "subscription title")
+		flags.StringVar(&siteURL, "site-url", "", "website URL")
+		flags.StringVar(&folder, "folder", "", "slash-separated OPML folder path")
+	})
+	if err != nil {
 		return err
 	}
-	if flags.NArg() != 1 {
-		return fmt.Errorf("usage: barks rss add [--title title] [--site-url url] [--folder path] <feed-url>")
+	if len(positional) != 1 {
+		return usageErrorf("usage: barks [--config <path>] rss add [--title <title>] [--site-url <url>] [--folder <path>] <feed-url>")
 	}
 
-	feedURL, err := normalizeHTTPURL(flags.Arg(0))
+	feedURL, err := normalizeHTTPURL(positional[0])
 	if err != nil {
 		return fmt.Errorf("invalid feed URL: %w", err)
 	}
 	normalizedSiteURL := ""
-	if strings.TrimSpace(*siteURL) != "" {
-		normalizedSiteURL, err = normalizeHTTPURL(*siteURL)
+	if strings.TrimSpace(siteURL) != "" {
+		normalizedSiteURL, err = normalizeHTTPURL(siteURL)
 		if err != nil {
 			return fmt.Errorf("invalid site URL: %w", err)
 		}
 	}
-	subscriptionTitle := strings.TrimSpace(*title)
+	subscriptionTitle := strings.TrimSpace(title)
 
 	added, err := stateStore.AddRSSSubscription(store.RSSSubscription{
 		Title:       subscriptionTitle,
 		TitleCustom: subscriptionTitle != "",
 		FeedURL:     feedURL,
 		SiteURL:     normalizedSiteURL,
-		FolderPath:  splitFolderPath(*folder),
+		FolderPath:  splitFolderPath(folder),
 	})
 	if errors.Is(err, store.ErrRSSSubscriptionExists) {
 		return fmt.Errorf("subscription already exists")
@@ -140,10 +295,14 @@ func rssAddCommand(stateStore *store.Store, args []string, output io.Writer) err
 }
 
 func rssDeleteCommand(stateStore *store.Store, args []string, output io.Writer) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: barks rss del <id>")
+	positional, err := parseCommandArgs("rss del", args, nil)
+	if err != nil {
+		return err
 	}
-	id, err := strconv.ParseInt(args[0], 10, 64)
+	if len(positional) != 1 {
+		return usageErrorf("usage: barks [--config <path>] rss del <id>")
+	}
+	id, err := strconv.ParseInt(positional[0], 10, 64)
 	if err != nil || id <= 0 {
 		return fmt.Errorf("subscription ID must be a positive integer")
 	}
@@ -159,10 +318,14 @@ func rssDeleteCommand(stateStore *store.Store, args []string, output io.Writer) 
 }
 
 func rssImportCommand(stateStore *store.Store, args []string, output io.Writer) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: barks rss import <file.opml>")
+	positional, err := parseCommandArgs("rss import", args, nil)
+	if err != nil {
+		return err
 	}
-	file, err := os.Open(args[0])
+	if len(positional) != 1 {
+		return usageErrorf("usage: barks [--config <path>] rss import <file.opml>")
+	}
+	file, err := os.Open(positional[0])
 	if err != nil {
 		return fmt.Errorf("read OPML: %w", err)
 	}
@@ -187,20 +350,24 @@ func rssImportCommand(stateStore *store.Store, args []string, output io.Writer) 
 }
 
 func rssExportCommand(stateStore *store.Store, args []string, output io.Writer) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: barks rss export <file.opml|->")
+	positional, err := parseCommandArgs("rss export", args, nil)
+	if err != nil {
+		return err
+	}
+	if len(positional) != 1 {
+		return usageErrorf("usage: barks [--config <path>] rss export <file.opml|->")
 	}
 	subscriptions, err := stateStore.ListRSSSubscriptions()
 	if err != nil {
 		return err
 	}
-	if args[0] == "-" {
+	if positional[0] == "-" {
 		return opml.Write(output, subscriptions)
 	}
-	if err := writeOPMLFile(args[0], subscriptions); err != nil {
+	if err := writeOPMLFile(positional[0], subscriptions); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(output, "Exported %d RSS subscriptions to %s\n", len(subscriptions), args[0])
+	_, err = fmt.Fprintf(output, "Exported %d RSS subscriptions to %s\n", len(subscriptions), positional[0])
 	return err
 }
 
