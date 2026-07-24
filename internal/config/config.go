@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,20 +28,39 @@ type EncryptionConfig struct {
 	Algorithm string `yaml:"algorithm"` // AES128, AES192, AES256
 	Mode      string `yaml:"mode"`      // CBC, ECB, GCM
 	Key       string `yaml:"key"`       // 16/24/32 chars depending on algorithm
-	IV        string `yaml:"iv"`        // 16 chars for CBC/ECB, 12 for GCM
+	IV        string `yaml:"iv"`        // deprecated: ignored; a random IV is generated per push
+}
+
+// ProxyConfig holds optional SOCKS/HTTP proxy settings for outbound API calls.
+type ProxyConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	Type     string `yaml:"type"` // socks4, socks5, socks5h, http
+	Host     string `yaml:"host"`
+	Port     int    `yaml:"port"`
+	Username string `yaml:"username"` // optional
+	Password string `yaml:"password"` // optional
 }
 
 // SourcesConfig holds configuration for all notification sources.
 type SourcesConfig struct {
 	V2EX V2EXConfig `yaml:"v2ex"`
+	RSS  RSSConfig  `yaml:"rss"`
 }
 
 // V2EXConfig holds V2EX-specific configuration.
 type V2EXConfig struct {
-	Enabled          bool   `yaml:"enabled"`
-	Token            string `yaml:"token"`
-	Interval         int    `yaml:"interval"`           // default poll interval in seconds
-	TokenRenewBefore int    `yaml:"token_renew_before"` // days before expiry to renew
+	Enabled          bool         `yaml:"enabled"`
+	Token            string       `yaml:"token"`
+	Interval         int          `yaml:"interval"`           // default poll interval in seconds
+	TokenRenewBefore int          `yaml:"token_renew_before"` // days before expiry to renew
+	Proxy            *ProxyConfig `yaml:"proxy"`              // optional per-source proxy
+}
+
+// RSSConfig holds RSS/Atom subscription polling settings.
+type RSSConfig struct {
+	Enabled  bool         `yaml:"enabled"`
+	Interval int          `yaml:"interval"` // polling interval in seconds
+	Proxy    *ProxyConfig `yaml:"proxy"`    // optional per-source proxy
 }
 
 // Load reads and parses a YAML configuration file.
@@ -65,15 +85,94 @@ func Load(path string) (*Config, error) {
 	if cfg.Sources.V2EX.TokenRenewBefore <= 0 {
 		cfg.Sources.V2EX.TokenRenewBefore = 7
 	}
+	if cfg.Sources.RSS.Interval <= 0 {
+		cfg.Sources.RSS.Interval = 300
+	}
 
 	// Expand ~ and env vars in state directory path
 	cfg.StateDir = expandHome(cfg.StateDir)
 
+	// Validate
+	if err := cfg.validate(); err != nil {
+		return nil, fmt.Errorf("config validation: %w", err)
+	}
+
 	return cfg, nil
 }
 
+// LoadStateDir reads only the state directory needed by maintenance commands.
+// It intentionally skips daemon credential and source validation.
+func LoadStateDir(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var cfg struct {
+		StateDir string `yaml:"state_dir"`
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return "", err
+	}
+	if cfg.StateDir == "" {
+		cfg.StateDir = defaultStateDir()
+	}
+	return expandHome(cfg.StateDir), nil
+}
+
+// validate checks required fields are present.
+func (c *Config) validate() error {
+	if c.Bark.Key == "" {
+		return fmt.Errorf("bark.key is required")
+	}
+
+	if c.Bark.Encryption.Enabled {
+		if c.Bark.Encryption.Algorithm == "" {
+			return fmt.Errorf("encryption.algorithm is required when encryption is enabled")
+		}
+		if c.Bark.Encryption.Mode == "" {
+			return fmt.Errorf("encryption.mode is required when encryption is enabled")
+		}
+		if c.Bark.Encryption.Key == "" {
+			return fmt.Errorf("encryption.key is required when encryption is enabled")
+		}
+	}
+
+	if c.Sources.V2EX.Enabled {
+		if c.Sources.V2EX.Token == "" {
+			return fmt.Errorf("sources.v2ex.token is required when v2ex is enabled")
+		}
+		if err := validateProxy(c.Sources.V2EX.Proxy, "sources.v2ex.proxy"); err != nil {
+			return err
+		}
+	}
+	if c.Sources.RSS.Enabled {
+		if err := validateProxy(c.Sources.RSS.Proxy, "sources.rss.proxy"); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateProxy(p *ProxyConfig, path string) error {
+	if p == nil || !p.Enabled {
+		return nil
+	}
+	switch p.Type {
+	case "socks4", "socks5", "socks5h", "http":
+	default:
+		return fmt.Errorf("%s.type must be one of: socks4, socks5, socks5h, http", path)
+	}
+	if p.Host == "" {
+		return fmt.Errorf("%s.host is required when proxy is enabled", path)
+	}
+	if p.Port <= 0 || p.Port > 65535 {
+		return fmt.Errorf("%s.port must be between 1 and 65535", path)
+	}
+	return nil
+}
+
 // defaultStateDir returns the platform-appropriate state directory.
-// Respects BARKS_STATE_DIR env var, otherwise uses os.UserConfigDir().
 func defaultStateDir() string {
 	if dir := os.Getenv("BARKS_STATE_DIR"); dir != "" {
 		return dir
@@ -81,17 +180,21 @@ func defaultStateDir() string {
 	if dir, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(dir, "barks")
 	}
-	// Ultimate fallback
 	return "~/.config/barks"
 }
 
 // expandHome expands a leading ~ to the user's home directory.
 func expandHome(path string) string {
-	if strings.HasPrefix(path, "~") {
-		home, err := os.UserHomeDir()
-		if err == nil {
-			return filepath.Join(home, path[1:])
-		}
+	path = os.ExpandEnv(path)
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path
 	}
-	return path
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return path
+	}
+	if path == "~" {
+		return home
+	}
+	return filepath.Join(home, strings.TrimPrefix(path, "~/"))
 }

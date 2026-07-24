@@ -1,9 +1,9 @@
 # User config (contains secrets)
 config.yaml
+/RSStT_export_*.opml
 
 # Build output
-barks
-/tmp/
+/barks
 
 # IDE
 .idea/

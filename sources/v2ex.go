@@ -1,6 +1,9 @@
 package sources
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,45 +11,71 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"barks/internal/config"
+	proxypkg "barks/internal/proxy"
 	"barks/internal/store"
 )
 
 const (
-	v2exBaseURL       = "https://www.v2ex.com"
-	v2exAPIBase       = "https://www.v2ex.com/api/v2"
-	v2exIconURL       = "https://www.v2ex.com/static/icon-192.png"
-	minTokenRemaining = 7 * 24 * time.Hour // renew if less than 7 days remain
+	v2exBaseURL = "https://www.v2ex.com"
+	v2exAPIBase = "https://www.v2ex.com/api/v2"
+	v2exIconURL = "https://www.v2ex.com/static/icon-192.png"
 )
+
+// tokenMaxLifetime is the maximum V2EX token lifetime in seconds (180 days).
+const tokenMaxLifetime = 15552000
+
+const defaultMaxNotificationPages = 100
 
 // V2EXSource polls the V2EX notifications API and produces Bark notifications.
 type V2EXSource struct {
-	cfg   config.V2EXConfig
-	store *store.Store
-	http  *http.Client
+	cfg        config.V2EXConfig
+	store      *store.Store
+	http       *http.Client
+	apiBaseURL string
+	maxPages   int
 
-	mu             sync.Mutex
-	interval       time.Duration
-	warnedRegular  bool
-	tokenChecked   bool
-	token          string
-	tokenCreated   int64
-	tokenExpiresIn int64
-	tokenScope     string
+	mu                sync.Mutex
+	interval          time.Duration
+	warnedRegular     bool
+	tokenStateLoaded  bool
+	tokenChecked      bool
+	token             string
+	tokenCreated      int64
+	tokenExpiresIn    int64
+	tokenScope        string
+	minTokenRemaining time.Duration
 }
 
 // NewV2EXSource creates a new V2EX notification source.
 func NewV2EXSource(cfg config.V2EXConfig, st *store.Store) *V2EXSource {
+	renewDays := cfg.TokenRenewBefore
+	if renewDays <= 0 {
+		renewDays = 7
+	}
+
+	var transport http.RoundTripper
+	if cfg.Proxy != nil && cfg.Proxy.Enabled {
+		var err error
+		transport, err = proxypkg.NewTransport(*cfg.Proxy)
+		if err != nil {
+			log.Printf("[v2ex] Failed to configure proxy, using direct connection: %v", err)
+		}
+	}
+
 	return &V2EXSource{
-		cfg:      cfg,
-		store:    st,
-		interval: time.Duration(cfg.Interval) * time.Second,
+		cfg:               cfg,
+		store:             st,
+		apiBaseURL:        v2exAPIBase,
+		maxPages:          defaultMaxNotificationPages,
+		interval:          time.Duration(cfg.Interval) * time.Second,
+		minTokenRemaining: time.Duration(renewDays) * 24 * time.Hour,
 		http: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   30 * time.Second,
+			Transport: transport,
 		},
 	}
 }
@@ -72,54 +101,84 @@ func (s *V2EXSource) setInterval(d time.Duration) {
 }
 
 // Fetch retrieves new V2EX notifications (with deduplication).
-func (s *V2EXSource) Fetch() ([]Notification, error) {
-	token := s.getToken()
+func (s *V2EXSource) Fetch(ctx context.Context) ([]Notification, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Ensure token state is initialized on first run
-	if !s.tokenChecked {
-		if err := s.checkToken(token); err != nil {
-			log.Printf("[v2ex] Initial token check failed: %v", err)
+	s.mu.Lock()
+	checked := s.tokenChecked
+	loaded := s.tokenStateLoaded
+	s.mu.Unlock()
+
+	if !checked {
+		// Try loading stored token state first to skip an API call
+		if !loaded {
+			s.loadStoredToken()
 		}
-		s.tokenChecked = true
+		s.mu.Lock()
+		checked = s.tokenChecked
+		s.mu.Unlock()
+		if !checked {
+			if err := s.checkToken(ctx, s.getToken()); err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				log.Printf("[v2ex] Initial token check failed; will retry: %v", err)
+			}
+		}
 	}
 
 	// Check if token needs renewal
-	if err := s.renewTokenIfNeeded(token); err != nil {
+	token := s.getToken()
+	if err := s.renewTokenIfNeeded(ctx, token); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		log.Printf("[v2ex] Token renewal check failed: %v", err)
 	}
 
-	// Use potentially updated token
 	token = s.getToken()
 
+	// Load dedup state
+	lastIDStr, err := s.store.Get("v2ex", "last_id")
+	if err != nil {
+		return nil, fmt.Errorf("load last_id: %w", err)
+	}
+	coldStart := lastIDStr == ""
+	lastID := 0
+	if !coldStart {
+		lastID, err = strconv.Atoi(lastIDStr)
+		if err != nil {
+			return nil, fmt.Errorf("parse last_id %q: %w", lastIDStr, err)
+		}
+		if lastID < 0 {
+			return nil, fmt.Errorf("parse last_id %q: value must not be negative", lastIDStr)
+		}
+	}
+
 	// Fetch notifications
-	notifs, rateLimitInfo, err := s.fetchNotifications(token)
+	notifs, rateLimitInfo, err := s.fetchNotifications(ctx, token, lastID, coldStart)
+	s.adjustInterval(rateLimitInfo)
 	if err != nil {
 		return nil, err
 	}
 
-	// Adjust interval based on rate limits
-	s.adjustInterval(rateLimitInfo)
-
-	// Load state for dedup
-	lastIDStr, _ := s.store.Get("v2ex", "last_id")
-	lastID := 0
-	if lastIDStr != "" {
-		fmt.Sscanf(lastIDStr, "%d", &lastID)
-	}
-
-	// Filter: only return notifications newer than lastID, track the max new ID
 	var result []Notification
 	maxID := lastID
 
-	// Cold start: no lastID yet — don't flood the user, just record the high-water mark
-	if lastID == 0 && len(notifs) > 0 {
+	if coldStart {
+		// Cold start: record high-water mark, don't flood
 		for _, n := range notifs {
 			if n.ID > maxID {
 				maxID = n.ID
 			}
 		}
-		log.Printf("[v2ex] Cold start: skipping %d historical notifications, high-water mark set to %d",
-			len(notifs), maxID)
+		if len(notifs) > 0 {
+			log.Printf("[v2ex] Cold start: skipping %d historical notifications, high-water mark set to %d",
+				len(notifs), maxID)
+		}
 	} else {
 		for _, n := range notifs {
 			if n.ID <= lastID {
@@ -129,27 +188,40 @@ func (s *V2EXSource) Fetch() ([]Notification, error) {
 				maxID = n.ID
 			}
 			result = append(result, Notification{
-				Title:    "V2EX",
-				Subtitle: fmt.Sprintf("%s 在回复中提到了你", n.Member.Username),
-				Body:     n.Payload,
-				URL:      extractTopicURL(n.Text),
-				Icon:     v2exIconURL,
-				Group:    "V2EX",
+				Title:      "V2EX",
+				Subtitle:   fmt.Sprintf("%s 在回复中提到了你", n.Member.Username),
+				Body:       n.Payload,
+				URL:        extractTopicURL(n.Text),
+				Icon:       v2exIconURL,
+				Group:      "V2EX",
+				deliveryID: strconv.Itoa(n.ID),
 			})
 		}
-		// Reverse: API returns newest-first; push oldest-first so the newest
-		// arrives last and appears at the top of Notification Center.
+		// Reverse: push oldest-first so newest arrives last (top of Notification Center)
 		for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
 			result[i], result[j] = result[j], result[i]
 		}
 	}
 
-	// Persist updated last ID
-	if maxID > lastID {
-		_ = s.store.Set("v2ex", "last_id", fmt.Sprintf("%d", maxID))
+	if coldStart {
+		if err := s.store.Set("v2ex", "last_id", fmt.Sprintf("%d", maxID)); err != nil {
+			return nil, fmt.Errorf("persist cold-start last_id: %w", err)
+		}
 	}
 
 	return result, nil
+}
+
+// Acknowledge advances the V2EX high-water mark after Bark accepts a push.
+func (s *V2EXSource) Acknowledge(notification Notification) error {
+	if notification.deliveryID == "" {
+		return nil
+	}
+	sourceID, err := strconv.Atoi(notification.deliveryID)
+	if err != nil || sourceID <= 0 {
+		return fmt.Errorf("invalid V2EX delivery ID %q", notification.deliveryID)
+	}
+	return s.store.Set("v2ex", "last_id", notification.deliveryID)
 }
 
 // getToken returns the current token (thread-safe).
@@ -167,6 +239,11 @@ func (s *V2EXSource) setToken(t string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.token = t
+	s.tokenScope = ""
+	s.tokenCreated = 0
+	s.tokenExpiresIn = 0
+	s.tokenChecked = false
+	s.warnedRegular = false
 }
 
 // ---------------------------------------------------------------------------
@@ -205,38 +282,96 @@ type notificationItem struct {
 	} `json:"member"`
 }
 
-// rateLimitInfo holds parsed rate-limit headers.
 type rateLimitInfo struct {
 	Limit     int
 	Remaining int
-	Reset     int64 // unix timestamp
+	Reset     int64
+}
+
+// ---------------------------------------------------------------------------
+// Stored token state
+// ---------------------------------------------------------------------------
+
+// storedTokenState is the JSON blob persisted for token info.
+type storedTokenState struct {
+	Token               string `json:"token"`
+	ConfiguredTokenHash string `json:"configured_token_hash,omitempty"`
+	Created             int64  `json:"created"`
+	ExpiresIn           int64  `json:"expires_in"`
+	Scope               string `json:"scope"`
+}
+
+func tokenFingerprint(token string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
+}
+
+// loadStoredToken attempts to restore token state from the store on startup.
+func (s *V2EXSource) loadStoredToken() {
+	var st storedTokenState
+	if err := s.store.GetJSON("v2ex", "token", &st); err != nil {
+		log.Printf("[v2ex] Failed to load stored token: %v", err)
+		return
+	}
+	s.mu.Lock()
+	s.tokenStateLoaded = true
+	s.mu.Unlock()
+	if st.Token == "" {
+		return
+	}
+	if st.ConfiguredTokenHash != "" && st.ConfiguredTokenHash != tokenFingerprint(s.cfg.Token) {
+		log.Printf("[v2ex] Configured token changed; ignoring stored renewed token")
+		return
+	}
+
+	s.mu.Lock()
+	s.token = st.Token
+	s.tokenScope = st.Scope
+	s.tokenCreated = st.Created
+	s.tokenExpiresIn = st.ExpiresIn
+	s.tokenChecked = st.Scope != "" && st.Created > 0 && st.ExpiresIn > 0
+	s.mu.Unlock()
+
+	log.Printf("[v2ex] Loaded stored token: scope=%s, created=%d, expires_in=%ds",
+		st.Scope, st.Created, st.ExpiresIn)
+
+	// Warn if stored token is regular
+	if st.Scope == "regular" {
+		log.Printf("[v2ex] WARNING: Stored token is 'regular' scope — cannot auto-renew.")
+		s.mu.Lock()
+		s.warnedRegular = true
+		s.mu.Unlock()
+	}
 }
 
 // ---------------------------------------------------------------------------
 // Token management
 // ---------------------------------------------------------------------------
 
-// checkToken fetches token info from V2EX and stores the state.
-func (s *V2EXSource) checkToken(token string) error {
-	info, err := s.fetchTokenInfo(token)
+func (s *V2EXSource) checkToken(ctx context.Context, token string) error {
+	info, err := s.fetchTokenInfo(ctx, token)
 	if err != nil {
 		return err
 	}
 
 	s.mu.Lock()
+	s.token = token
 	s.tokenScope = info.Scope
 	s.tokenCreated = info.Created
 	s.tokenExpiresIn = info.Expiration
+	s.tokenChecked = true
+	s.warnedRegular = info.Scope == "regular"
 	s.mu.Unlock()
 
-	// Persist to SQLite store
-	tokenData := map[string]interface{}{
-		"token":      token,
-		"created":    info.Created,
-		"expires_in": info.Expiration,
-		"scope":      info.Scope,
+	tokenData := storedTokenState{
+		Token:               token,
+		ConfiguredTokenHash: tokenFingerprint(s.cfg.Token),
+		Created:             info.Created,
+		ExpiresIn:           info.Expiration,
+		Scope:               info.Scope,
 	}
-	_ = s.store.SetJSON("v2ex", "token", tokenData)
+	if err := s.store.SetJSON("v2ex", "token", tokenData); err != nil {
+		log.Printf("[v2ex] Failed to persist token state: %v", err)
+	}
 
 	log.Printf("[v2ex] Token scope=%s, created=%d, expires_in=%ds, good_for=%d days",
 		info.Scope, info.Created, info.Expiration, info.GoodForDays)
@@ -248,24 +383,21 @@ func (s *V2EXSource) checkToken(token string) error {
 	return nil
 }
 
-// renewTokenIfNeeded checks whether the current token is about to expire
-// and creates a new one if necessary.
-func (s *V2EXSource) renewTokenIfNeeded(token string) error {
+func (s *V2EXSource) renewTokenIfNeeded(ctx context.Context, token string) error {
 	s.mu.Lock()
 	scope := s.tokenScope
 	created := s.tokenCreated
 	expiresIn := s.tokenExpiresIn
 	warned := s.warnedRegular
+	minRemaining := s.minTokenRemaining
 	s.mu.Unlock()
 
-	// If we haven't checked the token yet or scope is not everything, skip
 	if scope == "" {
 		return nil
 	}
 	if scope == "regular" {
 		if !warned {
-			log.Printf("[v2ex] Token is 'regular' scope — cannot auto-renew. " +
-				"Please generate an 'everything' token manually.")
+			log.Printf("[v2ex] Token is 'regular' scope — cannot auto-renew.")
 			s.mu.Lock()
 			s.warnedRegular = true
 			s.mu.Unlock()
@@ -273,39 +405,42 @@ func (s *V2EXSource) renewTokenIfNeeded(token string) error {
 		return nil
 	}
 
-	// Calculate remaining time
 	expiryTime := time.Unix(created+expiresIn, 0)
 	remaining := time.Until(expiryTime)
 
-	if remaining > minTokenRemaining {
-		return nil // plenty of time left
+	if remaining > minRemaining {
+		return nil
 	}
 
 	log.Printf("[v2ex] Token expires in %v (at %s), renewing...",
 		remaining.Round(time.Hour), expiryTime.Format(time.RFC3339))
 
-	// Create new token
-	newToken, err := s.createToken(token, "everything", expiresIn)
+	// Create new token with the maximum lifetime (180 days), not the old token's remaining time
+	newToken, err := s.createToken(ctx, token, "everything", tokenMaxLifetime)
 	if err != nil {
 		return fmt.Errorf("create new token: %w", err)
 	}
 
-	log.Printf("[v2ex] New token created: %s...%s", newToken[:8], newToken[len(newToken)-4:])
+	log.Printf("[v2ex] New token created successfully")
 
-	// Update in-memory token
 	s.setToken(newToken)
+	pendingToken := storedTokenState{
+		Token:               newToken,
+		ConfiguredTokenHash: tokenFingerprint(s.cfg.Token),
+	}
+	if err := s.store.SetJSON("v2ex", "token", pendingToken); err != nil {
+		log.Printf("[v2ex] Failed to persist newly created token: %v", err)
+	}
 
-	// Update stored state — fetch info of the new token
-	if err := s.checkToken(newToken); err != nil {
-		log.Printf("[v2ex] Failed to fetch new token info: %v", err)
+	if err := s.checkToken(ctx, newToken); err != nil {
+		return fmt.Errorf("fetch new token info: %w", err)
 	}
 
 	return nil
 }
 
-// fetchTokenInfo calls GET /token.
-func (s *V2EXSource) fetchTokenInfo(token string) (*tokenInfo, error) {
-	body, _, err := s.doRequest(http.MethodGet, "/token", nil, token)
+func (s *V2EXSource) fetchTokenInfo(ctx context.Context, token string) (*tokenInfo, error) {
+	body, _, err := s.doRequest(ctx, http.MethodGet, "/token", nil, token)
 	if err != nil {
 		return nil, err
 	}
@@ -325,15 +460,14 @@ func (s *V2EXSource) fetchTokenInfo(token string) (*tokenInfo, error) {
 	return &info, nil
 }
 
-// createToken calls POST /tokens to create a new token.
-func (s *V2EXSource) createToken(authToken, scope string, expiration int64) (string, error) {
+func (s *V2EXSource) createToken(ctx context.Context, authToken, scope string, expiration int64) (string, error) {
 	payload := map[string]interface{}{
 		"scope":      scope,
 		"expiration": expiration,
 	}
 	payloadBytes, _ := json.Marshal(payload)
 
-	body, _, err := s.doRequest(http.MethodPost, "/tokens", payloadBytes, authToken)
+	body, _, err := s.doRequest(ctx, http.MethodPost, "/tokens", payloadBytes, authToken)
 	if err != nil {
 		return "", err
 	}
@@ -350,6 +484,9 @@ func (s *V2EXSource) createToken(authToken, scope string, expiration int64) (str
 	if err := json.Unmarshal(resp.Result, &result); err != nil {
 		return "", fmt.Errorf("parse token result: %w", err)
 	}
+	if result.Token == "" {
+		return "", fmt.Errorf("create token API returned an empty token")
+	}
 	return result.Token, nil
 }
 
@@ -357,9 +494,44 @@ func (s *V2EXSource) createToken(authToken, scope string, expiration int64) (str
 // Notification fetching
 // ---------------------------------------------------------------------------
 
-// fetchNotifications calls GET /notifications and returns parsed items plus rate-limit info.
-func (s *V2EXSource) fetchNotifications(token string) ([]notificationItem, rateLimitInfo, error) {
-	body, rl, err := s.doRequest(http.MethodGet, "/notifications?p=1", nil, token)
+func (s *V2EXSource) fetchNotifications(ctx context.Context, token string, lastID int, coldStart bool) ([]notificationItem, rateLimitInfo, error) {
+	var notifications []notificationItem
+	var latestRateLimit rateLimitInfo
+	seenIDs := make(map[int]struct{})
+	maxPages := s.maxPages
+	if maxPages <= 0 {
+		maxPages = defaultMaxNotificationPages
+	}
+
+	for page := 1; page <= maxPages; page++ {
+		items, rateLimit, err := s.fetchNotificationPage(ctx, token, page)
+		if rateLimit.Limit != 0 {
+			latestRateLimit = rateLimit
+		}
+		if err != nil {
+			return nil, latestRateLimit, err
+		}
+
+		for _, item := range items {
+			if _, seen := seenIDs[item.ID]; seen {
+				continue
+			}
+			seenIDs[item.ID] = struct{}{}
+			notifications = append(notifications, item)
+		}
+		if coldStart || len(items) == 0 || pageReachedLastID(items, lastID) {
+			return notifications, latestRateLimit, nil
+		}
+	}
+
+	return nil, latestRateLimit, fmt.Errorf(
+		"notification backlog exceeds %d pages before reaching last_id=%d; refusing partial batch",
+		maxPages, lastID,
+	)
+}
+
+func (s *V2EXSource) fetchNotificationPage(ctx context.Context, token string, page int) ([]notificationItem, rateLimitInfo, error) {
+	body, rl, err := s.doRequest(ctx, http.MethodGet, fmt.Sprintf("/notifications?p=%d", page), nil, token)
 	if err != nil {
 		return nil, rl, err
 	}
@@ -380,34 +552,40 @@ func (s *V2EXSource) fetchNotifications(token string) ([]notificationItem, rateL
 	return items, rl, nil
 }
 
+func pageReachedLastID(items []notificationItem, lastID int) bool {
+	for _, item := range items {
+		if item.ID <= lastID {
+			return true
+		}
+	}
+	return false
+}
+
 // ---------------------------------------------------------------------------
 // Rate limit handling
 // ---------------------------------------------------------------------------
 
-// adjustInterval dynamically adjusts the polling interval based on rate-limit headers.
 func (s *V2EXSource) adjustInterval(rl rateLimitInfo) {
 	if rl.Limit == 0 {
-		return // no rate limit info available
+		return
 	}
 
 	now := time.Now().Unix()
 	resetIn := time.Duration(rl.Reset-now) * time.Second
 	if resetIn <= 0 {
-		resetIn = 1 * time.Hour // assume 1 hour if we can't determine
+		resetIn = 1 * time.Hour
 	}
 
 	defaultInterval := time.Duration(s.cfg.Interval) * time.Second
 
 	switch {
 	case rl.Remaining <= 5:
-		// Critical: wait until reset
 		newInterval := resetIn
 		log.Printf("[v2ex] Rate limit critical (remaining=%d/%d), waiting %v until reset",
 			rl.Remaining, rl.Limit, newInterval.Round(time.Second))
 		s.setInterval(newInterval)
 
 	case float64(rl.Remaining) <= float64(rl.Limit)*0.3:
-		// Low: spread remaining requests evenly until reset
 		newInterval := resetIn / time.Duration(rl.Remaining)
 		if newInterval < defaultInterval {
 			newInterval = defaultInterval
@@ -417,7 +595,6 @@ func (s *V2EXSource) adjustInterval(rl rateLimitInfo) {
 		s.setInterval(newInterval)
 
 	default:
-		// Plenty: use default interval
 		s.setInterval(defaultInterval)
 	}
 }
@@ -426,16 +603,19 @@ func (s *V2EXSource) adjustInterval(rl rateLimitInfo) {
 // HTTP helper
 // ---------------------------------------------------------------------------
 
-// doRequest performs an HTTP request to the V2EX API and returns the body and rate-limit info.
-func (s *V2EXSource) doRequest(method, path string, reqBody []byte, token string) ([]byte, rateLimitInfo, error) {
-	url := v2exAPIBase + path
+func (s *V2EXSource) doRequest(ctx context.Context, method, path string, reqBody []byte, token string) ([]byte, rateLimitInfo, error) {
+	apiBaseURL := s.apiBaseURL
+	if apiBaseURL == "" {
+		apiBaseURL = v2exAPIBase
+	}
+	reqURL := apiBaseURL + path
 
-	var reqBodyReader io.Reader
+	var bodyReader io.Reader
 	if reqBody != nil {
-		reqBodyReader = strings.NewReader(string(reqBody))
+		bodyReader = bytes.NewReader(reqBody)
 	}
 
-	req, err := http.NewRequest(method, url, reqBodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, rateLimitInfo{}, fmt.Errorf("create request: %w", err)
 	}
@@ -451,51 +631,40 @@ func (s *V2EXSource) doRequest(method, path string, reqBody []byte, token string
 	}
 	defer resp.Body.Close()
 
-	// Read response body (limited to prevent OOM)
-	respBody := make([]byte, 0, 4096)
-	buf := make([]byte, 1024)
-	for {
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			respBody = append(respBody, buf[:n]...)
-			if len(respBody) > 1<<20 { // 1MB limit
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, rateLimitInfo{}, fmt.Errorf("read response: %w", err)
 	}
+
+	rl := parseRateLimit(resp.Header)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return respBody, rateLimitInfo{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	// Parse rate limit headers
-	rl := rateLimitInfo{}
-	if v := resp.Header.Get("X-Rate-Limit-Limit"); v != "" {
-		rl.Limit, _ = strconv.Atoi(v)
-	}
-	if v := resp.Header.Get("X-Rate-Limit-Remaining"); v != "" {
-		rl.Remaining, _ = strconv.Atoi(v)
-	}
-	if v := resp.Header.Get("X-Rate-Limit-Reset"); v != "" {
-		rl.Reset, _ = strconv.ParseInt(v, 10, 64)
+		return respBody, rl, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
 	}
 
 	return respBody, rl, nil
+}
+
+func parseRateLimit(header http.Header) rateLimitInfo {
+	rl := rateLimitInfo{}
+	if v := header.Get("X-Rate-Limit-Limit"); v != "" {
+		rl.Limit, _ = strconv.Atoi(v)
+	}
+	if v := header.Get("X-Rate-Limit-Remaining"); v != "" {
+		rl.Remaining, _ = strconv.Atoi(v)
+	}
+	if v := header.Get("X-Rate-Limit-Reset"); v != "" {
+		rl.Reset, _ = strconv.ParseInt(v, 10, 64)
+	}
+	return rl
 }
 
 // ---------------------------------------------------------------------------
 // URL extraction
 // ---------------------------------------------------------------------------
 
-// topicLinkRE matches href attributes in V2EX notification text,
-// looking for topic links like /t/1224199#reply134
 var topicLinkRE = regexp.MustCompile(`href="(/t/\d+(?:#reply\d+)?)"`)
 
-// extractTopicURL extracts a topic URL from V2EX notification HTML text
-// and converts it to a full https://www.v2ex.com URL.
 func extractTopicURL(text string) string {
 	matches := topicLinkRE.FindStringSubmatch(text)
 	if len(matches) >= 2 {

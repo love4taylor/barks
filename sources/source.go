@@ -1,6 +1,9 @@
 package sources
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Notification represents a single notification to be pushed via Bark.
 type Notification struct {
@@ -10,6 +13,11 @@ type Notification struct {
 	URL      string
 	Icon     string
 	Group    string
+
+	deliveryID string
+	sortUnix   int64
+	feedOrder  int64
+	itemOrder  int
 }
 
 // Source is the interface that all notification sources must implement.
@@ -23,6 +31,18 @@ type Source interface {
 	Interval() time.Duration
 
 	// Fetch retrieves new notifications. It should only return notifications
-	// that haven't been processed yet (the caller also performs deduplication).
-	Fetch() ([]Notification, error)
+	// that haven't been processed yet.
+	Fetch(context.Context) ([]Notification, error)
+}
+
+// DeliveryAcknowledger persists successful notification delivery. Sources that
+// implement it must return notifications in acknowledgement order.
+type DeliveryAcknowledger interface {
+	Acknowledge(Notification) error
+}
+
+// IntervalWaiter lets a source wake before its polling interval elapses.
+// RSS uses this to react to subscription changes committed by another process.
+type IntervalWaiter interface {
+	WaitForNextFetch(context.Context, time.Duration) error
 }

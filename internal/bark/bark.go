@@ -2,6 +2,7 @@ package bark
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	pushURL       = "https://api.day.app/push"
-	deviceURLFmt  = "https://api.day.app/%s"
+	pushURL      = "https://api.day.app/push"
+	deviceURLFmt = "https://api.day.app/%s"
+	ivAlphabet   = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 )
 
 // Client sends push notifications via Bark, with optional encryption.
@@ -31,14 +33,13 @@ type Client struct {
 
 // encryption holds the parsed encryption configuration.
 type encryption struct {
-	block cipher.Block
-	mode  string // CBC, ECB, GCM
-	iv    []byte
+	block  cipher.Block
+	mode   string // CBC, ECB, GCM
+	ivSize int
 }
 
 // PushParams holds all configurable parameters for a Bark push.
 type PushParams struct {
-	DeviceKey string `json:"device_key,omitempty"`
 	Title     string `json:"title,omitempty"`
 	Subtitle  string `json:"subtitle,omitempty"`
 	Body      string `json:"body,omitempty"`
@@ -51,6 +52,12 @@ type PushParams struct {
 	IsArchive string `json:"isArchive,omitempty"`
 	AutoCopy  string `json:"autoCopy,omitempty"`
 	Copy      string `json:"copy,omitempty"`
+}
+
+// barkResponse is the JSON response from the Bark API.
+type barkResponse struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
 }
 
 // NewClient creates a new Bark push client.
@@ -74,24 +81,41 @@ func NewClient(cfg config.BarkConfig) (*Client, error) {
 }
 
 // Push sends a push notification via Bark.
-// Uses encrypted form-encoded POST when encryption is configured,
-// otherwise uses JSON POST.
 func (c *Client) Push(p PushParams) error {
-	// Marshal params to JSON (without device_key for encrypted mode)
-	jsonBody, err := json.Marshal(p)
-	if err != nil {
-		return fmt.Errorf("bark: marshal payload: %w", err)
-	}
+	return c.PushContext(context.Background(), p)
+}
 
+// PushContext sends a push notification via Bark and supports cancellation.
+func (c *Client) PushContext(ctx context.Context, p PushParams) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.enc != nil {
-		return c.pushEncrypted(jsonBody)
+		return c.pushEncrypted(ctx, p)
 	}
+	return c.pushPlain(ctx, p)
+}
 
-	// Plain mode: include device_key in JSON body, POST to /push
-	p.DeviceKey = c.deviceKey
-	jsonBody, _ = json.Marshal(p)
+// pushPlain sends an unencrypted JSON POST to /push.
+func (c *Client) pushPlain(ctx context.Context, p PushParams) error {
+	payload := map[string]interface{}{
+		"device_key": c.deviceKey,
+		"title":      p.Title,
+		"subtitle":   p.Subtitle,
+		"body":       p.Body,
+		"icon":       p.Icon,
+		"url":        p.URL,
+		"group":      p.Group,
+		"sound":      p.Sound,
+		"level":      p.Level,
+		"badge":      p.Badge,
+		"isArchive":  p.IsArchive,
+		"autoCopy":   p.AutoCopy,
+		"copy":       p.Copy,
+	}
+	jsonBody, _ := json.Marshal(payload)
 
-	req, err := http.NewRequest(http.MethodPost, pushURL, bytes.NewReader(jsonBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pushURL, bytes.NewReader(jsonBody))
 	if err != nil {
 		return fmt.Errorf("bark: create request: %w", err)
 	}
@@ -103,27 +127,30 @@ func (c *Client) Push(p PushParams) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("bark: HTTP %d: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
+	return checkBarkResponse(resp)
 }
 
-// pushEncrypted encrypts the JSON payload and sends it via form-encoded POST.
-func (c *Client) pushEncrypted(jsonBody []byte) error {
-	iv := c.enc.iv
-	// If no IV configured, generate a random one
-	if iv == nil {
-		ivSize := 16
-		if c.enc.mode == "GCM" {
-			ivSize = 12
-		}
-		iv = make([]byte, ivSize)
-		if _, err := rand.Read(iv); err != nil {
-			return fmt.Errorf("bark: generate IV: %w", err)
-		}
+// pushEncrypted encrypts the JSON payload and sends it via form-encoded POST to /{deviceKey}.
+func (c *Client) pushEncrypted(ctx context.Context, p PushParams) error {
+	payload := map[string]interface{}{
+		"title":     p.Title,
+		"subtitle":  p.Subtitle,
+		"body":      p.Body,
+		"icon":      p.Icon,
+		"url":       p.URL,
+		"group":     p.Group,
+		"sound":     p.Sound,
+		"level":     p.Level,
+		"badge":     p.Badge,
+		"isArchive": p.IsArchive,
+		"autoCopy":  p.AutoCopy,
+		"copy":      p.Copy,
+	}
+	jsonBody, _ := json.Marshal(payload)
+
+	iv, err := c.enc.newIV()
+	if err != nil {
+		return fmt.Errorf("bark: generate IV: %w", err)
 	}
 
 	ciphertext, err := c.enc.encrypt(jsonBody, iv)
@@ -131,16 +158,16 @@ func (c *Client) pushEncrypted(jsonBody []byte) error {
 		return fmt.Errorf("bark: encrypt: %w", err)
 	}
 
+	// Ciphertext must be base64-encoded; IV is sent as raw string (URL-encoded by form).
 	encoded := base64.StdEncoding.EncodeToString(ciphertext)
 	ivStr := string(iv)
 
-	// Send as form-encoded POST to /{deviceKey}
 	form := url.Values{}
 	form.Set("ciphertext", encoded)
 	form.Set("iv", ivStr)
 
 	deviceURL := fmt.Sprintf(deviceURLFmt, c.deviceKey)
-	req, err := http.NewRequest(http.MethodPost, deviceURL, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, deviceURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return fmt.Errorf("bark: create encrypted request: %w", err)
 	}
@@ -152,11 +179,47 @@ func (c *Client) pushEncrypted(jsonBody []byte) error {
 	}
 	defer resp.Body.Close()
 
+	return checkBarkResponse(resp)
+}
+
+func (e *encryption) newIV() ([]byte, error) {
+	iv := make([]byte, e.ivSize)
+	const maxUnbiasedByte = 256 - (256 % len(ivAlphabet))
+	randomBytes := make([]byte, e.ivSize*2)
+
+	for index := 0; index < len(iv); {
+		if _, err := rand.Read(randomBytes); err != nil {
+			return nil, err
+		}
+		for _, randomByte := range randomBytes {
+			if int(randomByte) >= maxUnbiasedByte {
+				continue
+			}
+			iv[index] = ivAlphabet[int(randomByte)%len(ivAlphabet)]
+			index++
+			if index == len(iv) {
+				break
+			}
+		}
+	}
+	return iv, nil
+}
+
+// checkBarkResponse validates the Bark API HTTP response and JSON body.
+func checkBarkResponse(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("bark: HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
+	var br barkResponse
+	if err := json.Unmarshal(body, &br); err != nil {
+		return fmt.Errorf("bark: parse response: %w", err)
+	}
+	if br.Code != 200 {
+		return fmt.Errorf("bark: API error code=%d: %s", br.Code, br.Message)
+	}
 	return nil
 }
 
@@ -182,7 +245,6 @@ func setupEncryption(cfg config.EncryptionConfig) (*encryption, error) {
 	key := []byte(cfg.Key)
 	keyLen := len(key)
 
-	// Validate key length against algorithm
 	var expectedLen int
 	switch strings.ToUpper(cfg.Algorithm) {
 	case "AES128":
@@ -199,15 +261,13 @@ func setupEncryption(cfg config.EncryptionConfig) (*encryption, error) {
 	}
 
 	mode := strings.ToUpper(cfg.Mode)
+
+	var ivSize int
 	switch mode {
 	case "CBC", "ECB":
-		if len(cfg.IV) != 16 {
-			return nil, fmt.Errorf("%s requires 16-byte IV, got %d bytes", mode, len(cfg.IV))
-		}
+		ivSize = 16
 	case "GCM":
-		if len(cfg.IV) != 12 && len(cfg.IV) != 16 {
-			return nil, fmt.Errorf("GCM requires 12-byte (recommended) or 16-byte IV, got %d bytes", len(cfg.IV))
-		}
+		ivSize = 12
 	default:
 		return nil, fmt.Errorf("unsupported mode: %s (use CBC/ECB/GCM)", cfg.Mode)
 	}
@@ -218,9 +278,9 @@ func setupEncryption(cfg config.EncryptionConfig) (*encryption, error) {
 	}
 
 	return &encryption{
-		block: block,
-		mode:  mode,
-		iv:    []byte(cfg.IV),
+		block:  block,
+		mode:   mode,
+		ivSize: ivSize,
 	}, nil
 }
 
@@ -228,7 +288,6 @@ func setupEncryption(cfg config.EncryptionConfig) (*encryption, error) {
 // AES encryption modes
 // ---------------------------------------------------------------------------
 
-// encryptCBC encrypts with AES-CBC + PKCS7 padding.
 func encryptCBC(block cipher.Block, plaintext, iv []byte) ([]byte, error) {
 	padded := pkcs7Pad(plaintext, aes.BlockSize)
 	ciphertext := make([]byte, len(padded))
@@ -237,7 +296,6 @@ func encryptCBC(block cipher.Block, plaintext, iv []byte) ([]byte, error) {
 	return ciphertext, nil
 }
 
-// encryptECB encrypts with AES-ECB + PKCS7 padding.
 func encryptECB(block cipher.Block, plaintext []byte) ([]byte, error) {
 	padded := pkcs7Pad(plaintext, aes.BlockSize)
 	ciphertext := make([]byte, len(padded))
@@ -247,16 +305,14 @@ func encryptECB(block cipher.Block, plaintext []byte) ([]byte, error) {
 	return ciphertext, nil
 }
 
-// encryptGCM encrypts with AES-GCM (no padding, appends 16-byte auth tag).
 func encryptGCM(block cipher.Block, plaintext, iv []byte) ([]byte, error) {
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return nil, err
 	}
-	// GCM.Seal appends ciphertext to nonce, then appends auth tag.
-	// We want: ciphertext || tag (combined, as Bark expects).
 	nonce := make([]byte, gcm.NonceSize())
 	copy(nonce, iv)
+	// GCM.Seal returns: ciphertext || auth-tag (combined)
 	return gcm.Seal(nil, nonce, plaintext, nil), nil
 }
 
@@ -264,7 +320,6 @@ func encryptGCM(block cipher.Block, plaintext, iv []byte) ([]byte, error) {
 // PKCS7 padding
 // ---------------------------------------------------------------------------
 
-// pkcs7Pad adds PKCS#7 padding to make the data length a multiple of blockSize.
 func pkcs7Pad(data []byte, blockSize int) []byte {
 	padLen := blockSize - (len(data) % blockSize)
 	padding := bytes.Repeat([]byte{byte(padLen)}, padLen)

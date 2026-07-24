@@ -6,16 +6,24 @@
 bark:
   key: "your_bark_device_key_here"
 
-  # Optional: End-to-end encryption (AES-CBC/ECB/GCM)
-  # Generate key & IV:
-  #   key: cat /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | fold -w 16 | head -1
-  #   iv:  cat /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | fold -w 12 | head -1
+  # End-to-end encryption (AES-CBC/ECB/GCM).
+  # Barks generates a fresh random IV for every push and sends it with the request.
+  #
+  # Generate a key (requires openssl):
+  #   # AES128
+  #   openssl rand 256 | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 16  # key
+  #
+  #   # AES192
+  #   openssl rand 256 | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 24  # key
+  #
+  #   # AES256
+  #   openssl rand 256 | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 32  # key
+  #
   # encryption:
   #   enabled: true
-  #   algorithm: "AES128"       # AES128 / AES192 / AES256
-  #   mode: "GCM"               # CBC / ECB / GCM
-  #   key: "your_16_char_key"   # 16/24/32 chars (must match algorithm)
-  #   iv: "your_12_char_iv"     # 16 chars (CBC/ECB) or 12 chars (GCM)
+  #   algorithm: "AES128"
+  #   mode: "GCM"
+  #   key: "your_key_here"
 
 # Notification sources
 sources:
@@ -24,6 +32,31 @@ sources:
     token: "your_v2ex_api_token_here"
     interval: 120          # Polling interval in seconds (used when rate limits are healthy)
     token_renew_before: 7  # Days before expiry to auto-renew token
+
+    # Optional: per-source SOCKS/HTTP proxy
+    # proxy:
+    #   enabled: true
+    #   type: "socks5"        # socks4 / socks5 / socks5h / http
+    #   host: "127.0.0.1"
+    #   port: 1080
+    #   # username: ""        # optional
+    #   # password: ""        # optional
+
+  # RSS/Atom subscriptions are stored in the SQLite state database.
+  # Manage them with: barks rss list/add/del/import/export
+  # `rss add` does not require --title; feed metadata is detected automatically.
+  rss:
+    enabled: false
+    interval: 300         # Polling interval in seconds
+
+    # Optional: per-source SOCKS/HTTP proxy
+    # proxy:
+    #   enabled: true
+    #   type: "socks5h"       # socks4 / socks5 / socks5h / http
+    #   host: "127.0.0.1"
+    #   port: 1080
+    #   # username: ""        # optional
+    #   # password: ""        # optional
 
 # Directory for persisting state (SQLite database).
 # Defaults by platform:

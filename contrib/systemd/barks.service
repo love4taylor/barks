@@ -1,0 +1,13 @@
+[Unit]
+Description=Barks notification aggregator
+Documentation=https://github.com/love4taylor/barks
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/barks -config %E/barks/config.yaml
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=default.target
