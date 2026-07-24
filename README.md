@@ -21,7 +21,8 @@ payload encryption.
 ## Features
 
 - **V2EX notifications** with pagination, adaptive polling, and token renewal.
-- **RSS and Atom feeds** with OPML import/export and automatic format detection.
+- **RSS and Atom feeds** with per-feed adaptive polling, OPML import/export,
+  and automatic format detection.
 - **Reliable ordered delivery** with durable pending state and per-item
   acknowledgement.
 - **Live subscription updates** without restarting the daemon.
@@ -62,6 +63,7 @@ sources:
   rss:
     enabled: false
     interval: 300
+    max_interval: 21600
 ```
 
 Start the daemon:
@@ -76,12 +78,24 @@ Start the daemon:
 > entries discovered afterward generate notifications.
 
 By default Barks reads `config.yaml` from the current directory. Use
-`-config` before a command to select another file:
+`--config` before a command to select another file:
 
 ```bash
-./barks -config /path/to/config.yaml
-./barks -config /path/to/config.yaml rss list
+./barks --config /path/to/config.yaml
+./barks --config /path/to/config.yaml rss list
 ```
+
+Built-in help is available without a configuration file:
+
+```bash
+./barks --help
+./barks rss --help
+./barks rss add --help
+```
+
+Barks accepts long options only with `--`; single-dash forms such as
+`-config` and `-title` are rejected. The standalone `-` in `rss export -` is
+an output filename meaning stdout, not an option.
 
 ## Sources
 
@@ -110,6 +124,7 @@ sources:
   rss:
     enabled: true
     interval: 300
+    max_interval: 21600
 ```
 
 Subscriptions live in the SQLite state database. OPML files are used only for
@@ -142,7 +157,8 @@ import and export.
 ```
 
 A missing `--title` is shown as `(auto)` until the first successful fetch.
-Barks then stores the feed title and an empty website URL from feed metadata.
+Barks then stores the feed title and website URL from feed metadata when
+available.
 Automatic titles can follow future feed-title changes. Titles supplied through
 `--title`, OPML, or an existing migrated database remain user-controlled and
 are never overwritten.
@@ -150,6 +166,14 @@ are never overwritten.
 The running daemon notices committed subscription changes within about one
 second. Feed polling uses ETag and Last-Modified validators, and handles
 `304 Not Modified` without losing pending notifications.
+
+Scheduling is adaptive per feed and survives restarts. `interval` is the
+minimum interval. A feed with no new entries or a fetch failure backs off
+exponentially up to `max_interval`; finding a new entry resets it to the
+minimum. HTTP `Cache-Control`, `Expires`, and `Retry-After` can extend the next
+poll (with a seven-day safety cap). Feeds that are not due make no HTTP
+request, while durable pending notifications are still retried promptly. Set
+`max_interval` equal to `interval` for a fixed local polling interval.
 
 ## Configuration
 
@@ -170,7 +194,8 @@ configuration.
 | `sources.v2ex.token_renew_before` | Renew this many days before expiry | `7` |
 | `sources.v2ex.proxy` | V2EX-specific proxy block | — |
 | `sources.rss.enabled` | Enable RSS/Atom polling | `false` |
-| `sources.rss.interval` | Base feed polling interval, seconds | `300` |
+| `sources.rss.interval` | Minimum adaptive feed interval, seconds | `300` |
+| `sources.rss.max_interval` | Maximum local adaptive feed interval, seconds | `21600` |
 | `sources.rss.proxy` | RSS-specific proxy block | — |
 | `state_dir` | Directory containing `barks.db` | Platform default |
 
@@ -266,14 +291,14 @@ The unit uses systemd's `%E` specifier because `ExecStart` does not perform
 shell expansion of `$XDG_CONFIG_HOME`:
 
 ```ini
-ExecStart=%h/.local/bin/barks -config %E/barks/config.yaml
+ExecStart=%h/.local/bin/barks --config %E/barks/config.yaml
 ```
 
 Use the same config path for subscription management:
 
 ```bash
 "$HOME/.local/bin/barks" \
-  -config "$XDG_CONFIG_HOME/barks/config.yaml" \
+  --config "$XDG_CONFIG_HOME/barks/config.yaml" \
   rss list
 ```
 
@@ -293,6 +318,8 @@ loginctl enable-linger "$USER"
   keep their order on retry.
 - RSS entries are written to pending state before delivery and survive Bark
   failures, `304` responses, and daemon restarts.
+- Logs use RFC3339 timestamps, explicit levels, source names, and structured
+  `key=value` fields suitable for `journalctl` and text processing.
 - SIGINT and SIGTERM cancel source requests, Bark requests, proxy dialing,
   waits, and retries before shutdown completes.
 

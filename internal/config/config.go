@@ -58,9 +58,10 @@ type V2EXConfig struct {
 
 // RSSConfig holds RSS/Atom subscription polling settings.
 type RSSConfig struct {
-	Enabled  bool         `yaml:"enabled"`
-	Interval int          `yaml:"interval"` // polling interval in seconds
-	Proxy    *ProxyConfig `yaml:"proxy"`    // optional per-source proxy
+	Enabled     bool         `yaml:"enabled"`
+	Interval    int          `yaml:"interval"`     // minimum polling interval in seconds
+	MaxInterval int          `yaml:"max_interval"` // maximum adaptive interval in seconds
+	Proxy       *ProxyConfig `yaml:"proxy"`        // optional per-source proxy
 }
 
 // Load reads and parses a YAML configuration file.
@@ -87,6 +88,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Sources.RSS.Interval <= 0 {
 		cfg.Sources.RSS.Interval = 300
+	}
+	if cfg.Sources.RSS.MaxInterval <= 0 {
+		cfg.Sources.RSS.MaxInterval = max(6*60*60, cfg.Sources.RSS.Interval)
 	}
 
 	// Expand ~ and env vars in state directory path
@@ -146,6 +150,9 @@ func (c *Config) validate() error {
 		}
 	}
 	if c.Sources.RSS.Enabled {
+		if c.Sources.RSS.MaxInterval < c.Sources.RSS.Interval {
+			return fmt.Errorf("sources.rss.max_interval must be greater than or equal to sources.rss.interval")
+		}
 		if err := validateProxy(c.Sources.RSS.Proxy, "sources.rss.proxy"); err != nil {
 			return err
 		}

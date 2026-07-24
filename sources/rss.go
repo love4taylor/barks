@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -20,6 +21,7 @@ import (
 	"golang.org/x/net/html"
 
 	"barks/internal/config"
+	"barks/internal/logging"
 	proxypkg "barks/internal/proxy"
 	"barks/internal/store"
 )
@@ -33,6 +35,10 @@ const (
 	defaultRSSTitleRunes    = 200
 	defaultRSSSubtitleRunes = 300
 	defaultRSSRevisionPoll  = time.Second
+	defaultRSSInterval      = 5 * time.Minute
+	defaultRSSMaxInterval   = 6 * time.Hour
+	defaultRSSPendingRetry  = 30 * time.Second
+	maximumRSSServerDelay   = 7 * 24 * time.Hour
 	rssUserAgent            = "barks/1.0 (+https://github.com/love4taylor/barks)"
 	rssAcceptHeader         = "application/atom+xml, application/rss+xml, application/xml, text/xml, */*;q=0.1"
 )
@@ -41,19 +47,26 @@ type RSSSource struct {
 	cfg                  config.RSSConfig
 	store                *store.Store
 	http                 *http.Client
+	minInterval          time.Duration
+	maxInterval          time.Duration
 	interval             time.Duration
 	maxConcurrency       int
 	maxResponseBytes     int64
 	revisionPollInterval time.Duration
 	subscriptionRevision int64
+	now                  func() time.Time
+	scheduleMu           sync.RWMutex
 }
 
 type rssFeedState struct {
-	Initialized  bool             `json:"initialized"`
-	ETag         string           `json:"etag,omitempty"`
-	LastModified string           `json:"last_modified,omitempty"`
-	Seen         []string         `json:"seen,omitempty"`
-	Pending      []rssPendingItem `json:"pending,omitempty"`
+	Initialized         bool             `json:"initialized"`
+	ETag                string           `json:"etag,omitempty"`
+	LastModified        string           `json:"last_modified,omitempty"`
+	Seen                []string         `json:"seen,omitempty"`
+	Pending             []rssPendingItem `json:"pending,omitempty"`
+	PollIntervalSeconds int64            `json:"poll_interval_seconds,omitempty"`
+	NextFetchUnix       int64            `json:"next_fetch_unix,omitempty"`
+	ConsecutiveFailures int              `json:"consecutive_failures,omitempty"`
 }
 
 type rssPendingItem struct {
@@ -79,26 +92,40 @@ type rssFetchResult struct {
 	etag         string
 	lastModified string
 	notModified  bool
+	serverDelay  time.Duration
+	retryAfter   time.Duration
 	err          error
 }
 
 func NewRSSSource(cfg config.RSSConfig, stateStore *store.Store) *RSSSource {
+	minInterval := time.Duration(cfg.Interval) * time.Second
+	if minInterval <= 0 {
+		minInterval = defaultRSSInterval
+	}
+	maxInterval := time.Duration(cfg.MaxInterval) * time.Second
+	if maxInterval <= 0 {
+		maxInterval = max(defaultRSSMaxInterval, minInterval)
+	}
+
 	var transport http.RoundTripper
 	if cfg.Proxy != nil && cfg.Proxy.Enabled {
 		var err error
 		transport, err = proxypkg.NewTransport(*cfg.Proxy)
 		if err != nil {
-			log.Printf("[rss] Failed to configure proxy, using direct connection: %v", err)
+			logging.Warn("rss", "proxy configuration failed; using direct connection", "error", err)
 		}
 	}
 
 	return &RSSSource{
 		cfg:                  cfg,
 		store:                stateStore,
-		interval:             time.Duration(cfg.Interval) * time.Second,
+		minInterval:          minInterval,
+		maxInterval:          maxInterval,
+		interval:             minInterval,
 		maxConcurrency:       defaultRSSConcurrency,
 		maxResponseBytes:     defaultRSSMaxResponse,
 		revisionPollInterval: defaultRSSRevisionPoll,
+		now:                  time.Now,
 		http: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: transport,
@@ -108,7 +135,11 @@ func NewRSSSource(cfg config.RSSConfig, stateStore *store.Store) *RSSSource {
 
 func (s *RSSSource) Name() string { return "rss" }
 
-func (s *RSSSource) Interval() time.Duration { return s.interval }
+func (s *RSSSource) Interval() time.Duration {
+	s.scheduleMu.RLock()
+	defer s.scheduleMu.RUnlock()
+	return s.interval
+}
 
 func (s *RSSSource) Fetch(ctx context.Context) ([]Notification, error) {
 	if err := ctx.Err(); err != nil {
@@ -121,33 +152,47 @@ func (s *RSSSource) Fetch(ctx context.Context) ([]Notification, error) {
 	}
 	s.subscriptionRevision = revision
 	if len(subscriptions) == 0 {
+		s.setInterval(s.minInterval)
 		return nil, nil
 	}
 
+	now := s.nowTime()
 	jobs := make([]rssFeedJob, 0, len(subscriptions))
+	states := make([]rssFeedState, 0, len(subscriptions))
+	var notifications []Notification
 	for _, subscription := range subscriptions {
 		stateKey := rssFeedStateKey(subscription.FeedURL)
 		var state rssFeedState
 		if err := s.store.GetJSON(rssStateService, stateKey, &state); err != nil {
 			return nil, fmt.Errorf("load RSS state for %s: %w", feedDisplayName(subscription), err)
 		}
-		jobs = append(jobs, rssFeedJob{
+		job := rssFeedJob{
 			subscription: subscription,
 			stateKey:     stateKey,
 			state:        state,
-		})
+		}
+		if state.NextFetchUnix > now.Unix() {
+			states = append(states, state)
+			notifications = append(notifications, pendingNotifications(stateKey, state.Pending)...)
+			continue
+		}
+		jobs = append(jobs, job)
 	}
 
 	results := s.fetchAll(ctx, jobs)
-	fetchedAt := time.Now()
-	var notifications []Notification
+	fetchedAt := s.nowTime()
 	var fetchErrors []error
 	successfulFeeds := 0
 	for _, result := range results {
-		feedNotifications, success, err := s.processFetchResult(result, fetchedAt)
+		feedNotifications, state, success, err := s.processFetchResult(result, fetchedAt)
+		states = append(states, state)
 		if err != nil {
 			fetchErrors = append(fetchErrors, err)
-			log.Printf("[rss] %s: %v", feedDisplayName(result.job.subscription), err)
+			logging.Error("rss", "feed fetch failed",
+				"feed", feedDisplayName(result.job.subscription),
+				"consecutive_failures", state.ConsecutiveFailures,
+				"retry_at", time.Unix(state.NextFetchUnix, 0),
+				"error", err)
 		}
 		if success {
 			successfulFeeds++
@@ -164,6 +209,7 @@ func (s *RSSSource) Fetch(ctx context.Context) ([]Notification, error) {
 		}
 		return notifications[left].itemOrder > notifications[right].itemOrder
 	})
+	s.updateInterval(fetchedAt, states)
 
 	if successfulFeeds == 0 && len(notifications) == 0 && len(fetchErrors) > 0 {
 		return nil, errors.Join(fetchErrors...)
@@ -223,7 +269,7 @@ func (s *RSSSource) WaitForNextFetch(ctx context.Context, duration time.Duration
 		case <-ticker.C:
 			revision, err := s.store.RSSSubscriptionRevision()
 			if err != nil {
-				log.Printf("[rss] Failed to check subscription revision: %v", err)
+				logging.Error("rss", "subscription revision check failed", "error", err)
 				continue
 			}
 			if revision != s.subscriptionRevision {
@@ -315,6 +361,9 @@ func (s *RSSSource) fetchFeed(ctx context.Context, job rssFeedJob) rssFetchResul
 		return result
 	}
 	defer response.Body.Close()
+	responseTime := s.nowTime()
+	result.serverDelay = rssCacheDelay(response.Header, responseTime)
+	result.retryAfter = rssRetryAfterDelay(response.Header.Get("Retry-After"), responseTime)
 
 	if response.StatusCode == http.StatusNotModified {
 		result.notModified = true
@@ -346,19 +395,26 @@ func (s *RSSSource) fetchFeed(ctx context.Context, job rssFeedJob) rssFetchResul
 	return result
 }
 
-func (s *RSSSource) processFetchResult(result rssFetchResult, fetchedAt time.Time) ([]Notification, bool, error) {
+func (s *RSSSource) processFetchResult(result rssFetchResult, fetchedAt time.Time) ([]Notification, rssFeedState, bool, error) {
 	state := result.job.state
 	if result.err != nil {
-		return pendingNotifications(result.job.stateKey, state.Pending), false, result.err
+		err := s.persistRSSFetchFailure(result.job.stateKey, &state, fetchedAt, result.retryAfter, result.err)
+		return pendingNotifications(result.job.stateKey, state.Pending), state, false, err
 	}
 	if result.notModified {
 		if !state.Initialized {
-			return nil, false, fmt.Errorf("feed returned 304 before initialization")
+			err := s.persistRSSFetchFailure(result.job.stateKey, &state, fetchedAt, result.retryAfter, errors.New("feed returned 304 before initialization"))
+			return nil, state, false, err
 		}
-		return pendingNotifications(result.job.stateKey, state.Pending), true, nil
+		s.scheduleRSSSuccess(&state, fetchedAt, false, false, result.serverDelay)
+		if err := s.store.SetJSON(rssStateService, result.job.stateKey, state); err != nil {
+			return pendingNotifications(result.job.stateKey, state.Pending), state, false, fmt.Errorf("persist RSS schedule: %w", err)
+		}
+		return pendingNotifications(result.job.stateKey, state.Pending), state, true, nil
 	}
 	if err := s.updateSubscriptionMetadata(&result.job.subscription, result.feed); err != nil {
-		return pendingNotifications(result.job.stateKey, state.Pending), false, err
+		err = s.persistRSSFetchFailure(result.job.stateKey, &state, fetchedAt, result.retryAfter, err)
+		return pendingNotifications(result.job.stateKey, state.Pending), state, false, err
 	}
 
 	if !state.Initialized {
@@ -373,11 +429,16 @@ func (s *RSSSource) processFetchResult(result rssFetchResult, fetchedAt time.Tim
 		state.ETag = result.etag
 		state.LastModified = result.lastModified
 		state.Seen = seen
+		s.scheduleRSSSuccess(&state, fetchedAt, false, true, result.serverDelay)
 		if err := s.store.SetJSON(rssStateService, result.job.stateKey, state); err != nil {
-			return nil, false, fmt.Errorf("persist RSS cold-start state: %w", err)
+			return nil, state, false, fmt.Errorf("persist RSS cold-start state: %w", err)
 		}
-		log.Printf("[rss] %s: cold start skipped %d historical item(s)", feedDisplayName(result.job.subscription), len(seen))
-		return nil, true, nil
+		logging.Info("rss", "cold start initialized",
+			"feed", feedDisplayName(result.job.subscription),
+			"historical_items_skipped", len(seen),
+			"poll_interval", time.Duration(state.PollIntervalSeconds)*time.Second,
+			"next_fetch", time.Unix(state.NextFetchUnix, 0))
+		return nil, state, true, nil
 	}
 
 	seen := make(map[string]struct{}, len(state.Seen))
@@ -407,13 +468,183 @@ func (s *RSSSource) processFetchResult(result rssFetchResult, fetchedAt time.Tim
 	}
 	state.ETag = result.etag
 	state.LastModified = result.lastModified
+	s.scheduleRSSSuccess(&state, fetchedAt, newItems > 0, false, result.serverDelay)
 	if err := s.store.SetJSON(rssStateService, result.job.stateKey, state); err != nil {
-		return nil, false, fmt.Errorf("persist RSS pending state: %w", err)
+		return nil, state, false, fmt.Errorf("persist RSS pending state: %w", err)
 	}
 	if newItems > 0 {
-		log.Printf("[rss] %s: discovered %d new item(s)", feedDisplayName(result.job.subscription), newItems)
+		logging.Info("rss", "new feed items discovered",
+			"feed", feedDisplayName(result.job.subscription),
+			"items", newItems)
 	}
-	return pendingNotifications(result.job.stateKey, state.Pending), true, nil
+	return pendingNotifications(result.job.stateKey, state.Pending), state, true, nil
+}
+
+func (s *RSSSource) persistRSSFetchFailure(stateKey string, state *rssFeedState, fetchedAt time.Time, retryAfter time.Duration, fetchErr error) error {
+	s.scheduleRSSFailure(state, fetchedAt, retryAfter)
+	if err := s.store.SetJSON(rssStateService, stateKey, *state); err != nil {
+		return errors.Join(fetchErr, fmt.Errorf("persist RSS failure schedule: %w", err))
+	}
+	return fetchErr
+}
+
+func (s *RSSSource) scheduleRSSSuccess(state *rssFeedState, fetchedAt time.Time, changed, initial bool, serverDelay time.Duration) {
+	pollInterval := s.minInterval
+	if !changed && !initial {
+		pollInterval = s.nextRSSPollInterval(*state)
+	}
+	state.ConsecutiveFailures = 0
+	s.setRSSSchedule(state, fetchedAt, pollInterval, serverDelay)
+}
+
+func (s *RSSSource) scheduleRSSFailure(state *rssFeedState, fetchedAt time.Time, retryAfter time.Duration) {
+	state.ConsecutiveFailures++
+	s.setRSSSchedule(state, fetchedAt, s.nextRSSPollInterval(*state), retryAfter)
+}
+
+func (s *RSSSource) nextRSSPollInterval(state rssFeedState) time.Duration {
+	current := time.Duration(state.PollIntervalSeconds) * time.Second
+	if current < s.minInterval {
+		current = s.minInterval
+	}
+	if current <= 0 || s.maxInterval <= 0 {
+		return current
+	}
+	if current >= s.maxInterval || current > s.maxInterval/2 {
+		return s.maxInterval
+	}
+	return current * 2
+}
+
+func (s *RSSSource) setRSSSchedule(state *rssFeedState, fetchedAt time.Time, pollInterval, serverDelay time.Duration) {
+	if serverDelay > maximumRSSServerDelay {
+		serverDelay = maximumRSSServerDelay
+	}
+	if serverDelay < 0 {
+		serverDelay = 0
+	}
+	effectiveDelay := max(pollInterval, serverDelay)
+	state.PollIntervalSeconds = durationSeconds(pollInterval)
+	state.NextFetchUnix = fetchedAt.Add(effectiveDelay).Unix()
+}
+
+func (s *RSSSource) updateInterval(now time.Time, states []rssFeedState) {
+	nextInterval := s.minInterval
+	hasSchedule := false
+	hasPending := false
+	for _, state := range states {
+		if len(state.Pending) > 0 {
+			hasPending = true
+		}
+		remaining := time.Duration(0)
+		if state.NextFetchUnix > 0 {
+			remaining = time.Unix(state.NextFetchUnix, 0).Sub(now)
+			if remaining < 0 {
+				remaining = 0
+			}
+		}
+		if !hasSchedule || remaining < nextInterval {
+			nextInterval = remaining
+			hasSchedule = true
+		}
+	}
+	if !hasSchedule {
+		nextInterval = s.minInterval
+	}
+	if hasPending && defaultRSSPendingRetry < nextInterval {
+		nextInterval = defaultRSSPendingRetry
+	}
+	s.setInterval(nextInterval)
+}
+
+func (s *RSSSource) setInterval(interval time.Duration) {
+	s.scheduleMu.Lock()
+	s.interval = interval
+	s.scheduleMu.Unlock()
+}
+
+func (s *RSSSource) nowTime() time.Time {
+	if s.now == nil {
+		return time.Now()
+	}
+	return s.now()
+}
+
+func durationSeconds(duration time.Duration) int64 {
+	if duration <= 0 {
+		return 0
+	}
+	return int64((duration-1)/time.Second) + 1
+}
+
+func rssCacheDelay(header http.Header, now time.Time) time.Duration {
+	age, _ := parseRSSHeaderSeconds(header.Get("Age"))
+	cacheControlValues := header.Values("Cache-Control")
+	for _, value := range cacheControlValues {
+		for _, directive := range strings.Split(value, ",") {
+			name, _, _ := strings.Cut(strings.TrimSpace(directive), "=")
+			if strings.EqualFold(name, "no-cache") || strings.EqualFold(name, "no-store") {
+				return 0
+			}
+		}
+	}
+	for _, value := range cacheControlValues {
+		for _, directive := range strings.Split(value, ",") {
+			name, rawValue, found := strings.Cut(strings.TrimSpace(directive), "=")
+			if !found || !strings.EqualFold(name, "max-age") {
+				continue
+			}
+			maxAge, valid := parseRSSHeaderSeconds(strings.Trim(rawValue, "\""))
+			if !valid {
+				continue
+			}
+			return boundedRSSServerDelay(maxAge - age)
+		}
+	}
+
+	expires, err := http.ParseTime(header.Get("Expires"))
+	if err != nil {
+		return 0
+	}
+	reference := now
+	if serverDate, err := http.ParseTime(header.Get("Date")); err == nil {
+		reference = serverDate
+	}
+	return boundedRSSServerDelay(int64(expires.Sub(reference)/time.Second) - age)
+}
+
+func rssRetryAfterDelay(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return boundedRSSServerDelay(seconds)
+	}
+	retryAt, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	return boundedRSSServerDelay(int64(retryAt.Sub(now) / time.Second))
+}
+
+func parseRSSHeaderSeconds(value string) (int64, bool) {
+	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || seconds < 0 {
+		return 0, false
+	}
+	return seconds, true
+}
+
+func boundedRSSServerDelay(seconds int64) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	maximumSeconds := int64(maximumRSSServerDelay / time.Second)
+	if seconds > maximumSeconds {
+		seconds = maximumSeconds
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (s *RSSSource) updateSubscriptionMetadata(subscription *store.RSSSubscription, feed *gofeed.Feed) error {
@@ -430,7 +661,7 @@ func (s *RSSSource) updateSubscriptionMetadata(subscription *store.RSSSubscripti
 		subscription.SiteURL = siteURL
 	}
 	if updated {
-		log.Printf("[rss] %s: refreshed automatic metadata", feedDisplayName(*subscription))
+		logging.Info("rss", "automatic feed metadata refreshed", "feed", feedDisplayName(*subscription))
 	}
 	return nil
 }
