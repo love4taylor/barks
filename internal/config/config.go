@@ -18,7 +18,9 @@ type Config struct {
 
 // BarkConfig holds the Bark push service configuration.
 type BarkConfig struct {
-	Key        string           `yaml:"key"`
+	Key        string           `yaml:"key"`         // legacy single-device configuration
+	DeviceKeys []string         `yaml:"device_keys"` // preferred single- or multi-device configuration
+	IsArchive  bool             `yaml:"is_archive"`
 	Encryption EncryptionConfig `yaml:"encryption"`
 }
 
@@ -125,8 +127,8 @@ func LoadStateDir(path string) (string, error) {
 
 // validate checks required fields are present.
 func (c *Config) validate() error {
-	if c.Bark.Key == "" {
-		return fmt.Errorf("bark.key is required")
+	if err := validateBarkTargets(c.Bark); err != nil {
+		return err
 	}
 
 	if c.Bark.Encryption.Enabled {
@@ -158,6 +160,36 @@ func (c *Config) validate() error {
 		}
 	}
 
+	return nil
+}
+
+func validateBarkTargets(b BarkConfig) error {
+	if b.Key != "" && len(b.DeviceKeys) > 0 {
+		return fmt.Errorf("bark.key and bark.device_keys cannot both be set")
+	}
+	if b.Key == "" && len(b.DeviceKeys) == 0 {
+		return fmt.Errorf("bark.device_keys is required (or use legacy bark.key)")
+	}
+	if b.Key != "" {
+		if strings.TrimSpace(b.Key) != b.Key {
+			return fmt.Errorf("bark.key must not contain surrounding whitespace")
+		}
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(b.DeviceKeys))
+	for index, key := range b.DeviceKeys {
+		if strings.TrimSpace(key) == "" {
+			return fmt.Errorf("bark.device_keys[%d] must not be empty", index)
+		}
+		if strings.TrimSpace(key) != key {
+			return fmt.Errorf("bark.device_keys[%d] must not contain surrounding whitespace", index)
+		}
+		if _, exists := seen[key]; exists {
+			return fmt.Errorf("bark.device_keys[%d] duplicates an earlier device key", index)
+		}
+		seen[key] = struct{}{}
+	}
 	return nil
 }
 

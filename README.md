@@ -34,7 +34,7 @@ payload encryption.
 - Go 1.26.4 or newer.
 - CGO enabled and a C compiler available for
   [go-sqlite3](https://github.com/mattn/go-sqlite3).
-- A Bark device key.
+- One or more Bark device keys.
 - A V2EX token only when the V2EX source is enabled.
 
 ## Quick Start
@@ -52,7 +52,10 @@ Edit `config.yaml`:
 
 ```yaml
 bark:
-  key: "your_bark_device_key"
+  device_keys:
+    - "your_primary_bark_device_key"
+    - "your_second_bark_device_key"
+  is_archive: true
 
 sources:
   v2ex:
@@ -182,7 +185,9 @@ configuration.
 
 | Field | Description | Default |
 |-------|-------------|---------|
-| `bark.key` | Bark device key; required by the daemon | — |
+| `bark.device_keys` | Preferred list of Bark device keys | — |
+| `bark.key` | Legacy single-device alternative; do not combine with `device_keys` | — |
+| `bark.is_archive` | Keep notifications in Bark's in-app history | `false` |
 | `bark.encryption.enabled` | Enable encrypted Bark payloads | `false` |
 | `bark.encryption.algorithm` | `AES128`, `AES192`, or `AES256` | — |
 | `bark.encryption.mode` | `GCM`, `CBC`, or `ECB` | — |
@@ -226,7 +231,9 @@ Enter the same algorithm, mode, and key in the Bark app and `config.yaml`:
 
 ```yaml
 bark:
-  key: "your_bark_device_key"
+  device_keys:
+    - "your_primary_bark_device_key"
+    - "your_second_bark_device_key"
   encryption:
     enabled: true
     algorithm: "AES128"
@@ -236,8 +243,10 @@ bark:
 
 > [!NOTE]
 > Barks generates a fresh alphanumeric IV for every push: 12 bytes for GCM and
-> 16 bytes for CBC/ECB. The IV is sent as a raw request value; only the
-> ciphertext is base64-encoded. A configured legacy `iv` value is ignored.
+> 16 bytes for CBC/ECB. The IV is sent as a raw JSON value; only the ciphertext
+> is base64-encoded. A configured legacy `iv` value is ignored. All target
+> devices in one configuration must use the same encryption algorithm, mode,
+> and key because they receive the same encrypted payload.
 
 ## Per-Source Proxy
 
@@ -312,7 +321,8 @@ loginctl enable-linger "$USER"
 ## Reliability
 
 - Sources return notifications oldest-first.
-- Bark pushes are retried up to three times with cancellation-aware delays.
+- Bark pushes are retried up to three times with cancellation-aware delays;
+  after a partial batch failure, only failed devices are retried.
 - Durable source state advances only after Bark accepts each push.
 - A failed push or acknowledgement stops the current batch so later entries
   keep their order on retry.

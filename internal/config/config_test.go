@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +37,113 @@ sources:
 	}
 	if cfg.Sources.RSS.MaxInterval != 21600 {
 		t.Errorf("default RSS max interval: got %d, want 21600", cfg.Sources.RSS.MaxInterval)
+	}
+	if cfg.Bark.IsArchive {
+		t.Error("default bark.is_archive: got true, want false")
+	}
+}
+
+func TestLoadBarkArchive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.yaml")
+	content := `
+bark:
+  key: "testkey"
+  is_archive: true
+sources:
+  rss:
+    enabled: true
+`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Bark.IsArchive {
+		t.Error("bark.is_archive: got false, want true")
+	}
+}
+
+func TestLoadBarkDeviceKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.yaml")
+	content := `
+bark:
+  device_keys:
+    - "device-one"
+    - "device-two"
+sources:
+  rss:
+    enabled: true
+`
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := strings.Join(cfg.Bark.DeviceKeys, ","); got != "device-one,device-two" {
+		t.Fatalf("bark.device_keys = %q", got)
+	}
+	if cfg.Bark.Key != "" {
+		t.Fatalf("legacy bark.key = %q, want empty", cfg.Bark.Key)
+	}
+}
+
+func TestValidationBarkTargets(t *testing.T) {
+	tests := []struct {
+		name    string
+		bark    string
+		wantErr string
+	}{
+		{
+			name:    "missing",
+			bark:    "  {}",
+			wantErr: "bark.device_keys is required",
+		},
+		{
+			name: "legacy and list",
+			bark: `
+  key: "legacy-device"
+  device_keys: ["device-one"]`,
+			wantErr: "cannot both be set",
+		},
+		{
+			name: "empty list item",
+			bark: `
+  device_keys: ["device-one", ""]`,
+			wantErr: "device_keys[1] must not be empty",
+		},
+		{
+			name: "duplicate list item",
+			bark: `
+  device_keys: ["device-one", "device-one"]`,
+			wantErr: "device_keys[1] duplicates",
+		},
+		{
+			name: "surrounding whitespace",
+			bark: `
+  device_keys: [" device-one"]`,
+			wantErr: "must not contain surrounding whitespace",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.yaml")
+			content := "bark:\n" + test.bark + "\nsources:\n  rss:\n    enabled: true\n"
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("Load error = %v, want substring %q", err, test.wantErr)
+			}
+		})
 	}
 }
 
@@ -140,7 +248,7 @@ sources:
 	}
 }
 
-func TestValidationMissingBarkKey(t *testing.T) {
+func TestValidationMissingBarkTargets(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.yaml")
 
@@ -148,7 +256,7 @@ func TestValidationMissingBarkKey(t *testing.T) {
 
 	_, err := Load(path)
 	if err == nil {
-		t.Fatal("expected error for missing bark.key")
+		t.Fatal("expected error for missing Bark target")
 	}
 }
 

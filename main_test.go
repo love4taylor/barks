@@ -99,13 +99,13 @@ func (p *cancelingPusher) PushContext(_ context.Context, _ bark.PushParams) erro
 	return errors.New("temporary failure")
 }
 
-func TestPushWithRetryStopsWhenCanceled(t *testing.T) {
+func TestPushNotificationStopsWhenCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pusher := &cancelingPusher{cancel: cancel}
 
-	err := pushWithRetry(ctx, pusher, sources.Notification{Subtitle: "test"})
+	err := pushNotification(ctx, pusher, sources.Notification{Subtitle: "test"})
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("pushWithRetry error = %v, want context.Canceled", err)
+		t.Fatalf("pushNotification error = %v, want context.Canceled", err)
 	}
 	if pusher.calls != 1 {
 		t.Fatalf("push calls = %d, want 1", pusher.calls)

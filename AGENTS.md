@@ -21,6 +21,7 @@ notifications through [Bark](https://bark.day.app). It currently supports:
 - V2EX notifications with pagination, rate-limit adaptation, and token renewal.
 - RSS/Atom subscriptions stored in SQLite and managed through a CLI.
 - Optional Bark-compatible AES encryption with a fresh IV per push.
+- Single- or multi-device delivery through the JSON `/push` API.
 - Per-source SOCKS4, SOCKS5, SOCKS5h, or HTTP proxies.
 
 The repository is a single Go module named `barks`. SQLite uses
@@ -36,7 +37,7 @@ main.go
   ├─ initialize Bark client
   └─ start one goroutine per enabled source
        ├─ Fetch(ctx)
-       ├─ push each notification with up to 3 attempts
+       ├─ push each notification through the Bark client's target-aware retries
        ├─ acknowledge only after Bark accepts it
        └─ wait for the source interval or a source-specific wake-up
 ```
@@ -199,10 +200,15 @@ rewrite migration behavior merely to simplify a test.
 
 ### Bark encryption
 
+- Send all plain and encrypted notifications as JSON to `/push`.
+- Use `device_key` for one target and `device_keys` for multiple targets.
+- Inspect every batch result and retry only failed targets, up to three attempts.
 - Generate a fresh alphanumeric IV for every encrypted push.
 - Use 12 bytes for GCM and 16 bytes for CBC/ECB.
-- Send the IV as the raw form value; base64-encode only the ciphertext.
+- Send the IV as the raw JSON value; base64-encode only the ciphertext.
 - GCM output is `ciphertext || authentication tag`.
+- Multi-device encrypted pushes require the same algorithm, mode, and key on
+  every target device.
 - The legacy configured `iv` field remains accepted but ignored for
   compatibility.
 - Treat both non-2xx HTTP status and Bark JSON responses with `code != 200` as

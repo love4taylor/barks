@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -19,16 +18,19 @@ import (
 )
 
 const (
-	pushURL      = "https://api.day.app/push"
-	deviceURLFmt = "https://api.day.app/%s"
-	ivAlphabet   = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	pushURL             = "https://api.day.app/push"
+	ivAlphabet          = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	maxPushAttempts     = 3
+	maxResponseBodySize = 1 << 20
 )
 
 // Client sends push notifications via Bark, with optional encryption.
 type Client struct {
-	deviceKey string
-	enc       *encryption
-	httpCli   *http.Client
+	deviceKeys    []string
+	isArchive     bool
+	enc           *encryption
+	httpCli       *http.Client
+	retryBaseWait time.Duration
 }
 
 // encryption holds the parsed encryption configuration.
@@ -56,14 +58,42 @@ type PushParams struct {
 
 // barkResponse is the JSON response from the Bark API.
 type barkResponse struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int                  `json:"code"`
+	Message string               `json:"message"`
+	Data    []barkDeviceResponse `json:"data"`
+}
+
+type barkDeviceResponse struct {
+	Code      int    `json:"code"`
+	Message   string `json:"message"`
+	DeviceKey string `json:"device_key"`
+}
+
+type pushRequest struct {
+	DeviceKey  string   `json:"device_key,omitempty"`
+	DeviceKeys []string `json:"device_keys,omitempty"`
+	PushParams
+	Ciphertext string `json:"ciphertext,omitempty"`
+	IV         string `json:"iv,omitempty"`
 }
 
 // NewClient creates a new Bark push client.
 func NewClient(cfg config.BarkConfig) (*Client, error) {
+	if cfg.Key != "" && len(cfg.DeviceKeys) > 0 {
+		return nil, fmt.Errorf("bark: key and device_keys cannot both be set")
+	}
+	deviceKeys := append([]string(nil), cfg.DeviceKeys...)
+	if len(deviceKeys) == 0 && cfg.Key != "" {
+		deviceKeys = []string{cfg.Key}
+	}
+	if len(deviceKeys) == 0 {
+		return nil, fmt.Errorf("bark: no device keys configured")
+	}
+
 	c := &Client{
-		deviceKey: cfg.Key,
+		deviceKeys:    deviceKeys,
+		isArchive:     cfg.IsArchive,
+		retryBaseWait: time.Second,
 		httpCli: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -90,96 +120,108 @@ func (c *Client) PushContext(ctx context.Context, p PushParams) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.enc != nil {
-		return c.pushEncrypted(ctx, p)
+	if p.IsArchive == "" && c.isArchive {
+		p.IsArchive = "1"
 	}
-	return c.pushPlain(ctx, p)
+
+	// Prepare once so target-specific retries resend the same encrypted message.
+	// A later source delivery calls PushContext again and receives a fresh IV.
+	request, err := c.prepareRequest(p)
+	if err != nil {
+		return err
+	}
+
+	pending := append([]string(nil), c.deviceKeys...)
+	var lastErr error
+	for attempt := 0; attempt < maxPushAttempts; attempt++ {
+		if attempt > 0 {
+			if err := c.waitBeforeRetry(ctx, attempt); err != nil {
+				return err
+			}
+		}
+
+		failed, err := c.sendRequest(ctx, request, pending)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if len(failed) > 0 {
+			pending = failed
+		}
+		lastErr = err
+	}
+
+	return fmt.Errorf("bark: push failed after %d attempts with %d of %d targets pending: %w",
+		maxPushAttempts, len(pending), len(c.deviceKeys), lastErr)
 }
 
-// pushPlain sends an unencrypted JSON POST to /push.
-func (c *Client) pushPlain(ctx context.Context, p PushParams) error {
-	payload := map[string]interface{}{
-		"device_key": c.deviceKey,
-		"title":      p.Title,
-		"subtitle":   p.Subtitle,
-		"body":       p.Body,
-		"icon":       p.Icon,
-		"url":        p.URL,
-		"group":      p.Group,
-		"sound":      p.Sound,
-		"level":      p.Level,
-		"badge":      p.Badge,
-		"isArchive":  p.IsArchive,
-		"autoCopy":   p.AutoCopy,
-		"copy":       p.Copy,
+func (c *Client) prepareRequest(p PushParams) (pushRequest, error) {
+	if c.enc == nil {
+		return pushRequest{PushParams: p}, nil
 	}
-	jsonBody, _ := json.Marshal(payload)
+
+	jsonBody, err := json.Marshal(p)
+	if err != nil {
+		return pushRequest{}, fmt.Errorf("bark: encode encrypted payload: %w", err)
+	}
+	iv, err := c.enc.newIV()
+	if err != nil {
+		return pushRequest{}, fmt.Errorf("bark: generate IV: %w", err)
+	}
+	ciphertext, err := c.enc.encrypt(jsonBody, iv)
+	if err != nil {
+		return pushRequest{}, fmt.Errorf("bark: encrypt: %w", err)
+	}
+
+	return pushRequest{
+		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
+		IV:         string(iv),
+	}, nil
+}
+
+func (c *Client) sendRequest(ctx context.Context, base pushRequest, targets []string) ([]string, error) {
+	requestBody := base
+	if len(targets) == 1 {
+		requestBody.DeviceKey = targets[0]
+	} else {
+		requestBody.DeviceKeys = append([]string(nil), targets...)
+	}
+
+	jsonBody, err := json.Marshal(requestBody)
+	if err != nil {
+		return nil, fmt.Errorf("bark: encode request: %w", err)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pushURL, bytes.NewReader(jsonBody))
 	if err != nil {
-		return fmt.Errorf("bark: create request: %w", err)
+		return nil, fmt.Errorf("bark: create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
-		return fmt.Errorf("bark: send request: %w", err)
+		return nil, fmt.Errorf("bark: send request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	return checkBarkResponse(resp)
+	return checkBarkResponse(resp, targets)
 }
 
-// pushEncrypted encrypts the JSON payload and sends it via form-encoded POST to /{deviceKey}.
-func (c *Client) pushEncrypted(ctx context.Context, p PushParams) error {
-	payload := map[string]interface{}{
-		"title":     p.Title,
-		"subtitle":  p.Subtitle,
-		"body":      p.Body,
-		"icon":      p.Icon,
-		"url":       p.URL,
-		"group":     p.Group,
-		"sound":     p.Sound,
-		"level":     p.Level,
-		"badge":     p.Badge,
-		"isArchive": p.IsArchive,
-		"autoCopy":  p.AutoCopy,
-		"copy":      p.Copy,
+func (c *Client) waitBeforeRetry(ctx context.Context, attempt int) error {
+	delay := time.Duration(attempt) * c.retryBaseWait
+	if delay <= 0 {
+		return ctx.Err()
 	}
-	jsonBody, _ := json.Marshal(payload)
-
-	iv, err := c.enc.newIV()
-	if err != nil {
-		return fmt.Errorf("bark: generate IV: %w", err)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
-
-	ciphertext, err := c.enc.encrypt(jsonBody, iv)
-	if err != nil {
-		return fmt.Errorf("bark: encrypt: %w", err)
-	}
-
-	// Ciphertext must be base64-encoded; IV is sent as raw string (URL-encoded by form).
-	encoded := base64.StdEncoding.EncodeToString(ciphertext)
-	ivStr := string(iv)
-
-	form := url.Values{}
-	form.Set("ciphertext", encoded)
-	form.Set("iv", ivStr)
-
-	deviceURL := fmt.Sprintf(deviceURLFmt, c.deviceKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, deviceURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return fmt.Errorf("bark: create encrypted request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
-
-	resp, err := c.httpCli.Do(req)
-	if err != nil {
-		return fmt.Errorf("bark: send encrypted request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	return checkBarkResponse(resp)
 }
 
 func (e *encryption) newIV() ([]byte, error) {
@@ -205,22 +247,66 @@ func (e *encryption) newIV() ([]byte, error) {
 	return iv, nil
 }
 
-// checkBarkResponse validates the Bark API HTTP response and JSON body.
-func checkBarkResponse(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("bark: HTTP %d: %s", resp.StatusCode, string(body))
+// checkBarkResponse validates both the top-level API result and batch device results.
+func checkBarkResponse(resp *http.Response, targets []string) ([]string, error) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
+	if err != nil {
+		return nil, fmt.Errorf("bark: read response: %w", err)
+	}
+	if len(body) > maxResponseBodySize {
+		return nil, fmt.Errorf("bark: response exceeds %d bytes", maxResponseBodySize)
 	}
 
 	var br barkResponse
-	if err := json.Unmarshal(body, &br); err != nil {
-		return fmt.Errorf("bark: parse response: %w", err)
+	parseErr := json.Unmarshal(body, &br)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		if parseErr == nil && br.Message != "" {
+			return nil, fmt.Errorf("bark: HTTP %d: %s", resp.StatusCode, br.Message)
+		}
+		return nil, fmt.Errorf("bark: HTTP %d", resp.StatusCode)
+	}
+	if parseErr != nil {
+		return nil, fmt.Errorf("bark: parse response: %w", parseErr)
 	}
 	if br.Code != 200 {
-		return fmt.Errorf("bark: API error code=%d: %s", br.Code, br.Message)
+		return nil, fmt.Errorf("bark: API error code=%d: %s", br.Code, br.Message)
 	}
-	return nil
+	if len(targets) <= 1 {
+		return nil, nil
+	}
+	if len(br.Data) != len(targets) {
+		return nil, fmt.Errorf("bark: batch response contains %d results for %d targets", len(br.Data), len(targets))
+	}
+
+	results := make(map[string]barkDeviceResponse, len(br.Data))
+	expected := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		expected[target] = struct{}{}
+	}
+	for _, result := range br.Data {
+		if _, ok := expected[result.DeviceKey]; !ok {
+			return nil, fmt.Errorf("bark: batch response contains an unknown target")
+		}
+		if _, duplicate := results[result.DeviceKey]; duplicate {
+			return nil, fmt.Errorf("bark: batch response contains a duplicate target")
+		}
+		results[result.DeviceKey] = result
+	}
+
+	failed := make([]string, 0)
+	for _, target := range targets {
+		result, ok := results[target]
+		if !ok {
+			return nil, fmt.Errorf("bark: batch response is missing a target")
+		}
+		if result.Code != 200 {
+			failed = append(failed, target)
+		}
+	}
+	if len(failed) > 0 {
+		return failed, fmt.Errorf("bark: %d of %d device pushes failed", len(failed), len(targets))
+	}
+	return nil, nil
 }
 
 // encrypt performs AES encryption according to the configured mode.

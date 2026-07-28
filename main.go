@@ -151,11 +151,11 @@ func runSource(ctx context.Context, src sources.Source, barkCli barkPusher, wg *
 		} else if len(notifications) > 0 {
 			logging.Info(name, "notifications fetched", "count", len(notifications))
 			for _, n := range notifications {
-				if err := pushWithRetry(ctx, barkCli, n); err != nil {
+				if err := pushNotification(ctx, barkCli, n); err != nil {
 					if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 						return
 					}
-					logging.Error(name, "Bark push failed", "attempts", 3, "error", err)
+					logging.Error(name, "Bark push failed", "error", err)
 					break
 				}
 				if acknowledger, ok := src.(sources.DeliveryAcknowledger); ok {
@@ -184,31 +184,22 @@ func waitForSource(ctx context.Context, src sources.Source) error {
 	return waitContext(ctx, src.Interval())
 }
 
-func pushWithRetry(ctx context.Context, barkCli barkPusher, n sources.Notification) error {
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if attempt > 0 {
-			if err := waitContext(ctx, time.Duration(attempt)*time.Second); err != nil {
-				return err
-			}
-		}
-		err := barkCli.PushContext(ctx, bark.PushParams{
-			Title:    n.Title,
-			Subtitle: n.Subtitle,
-			Body:     n.Body,
-			URL:      n.URL,
-			Icon:     n.Icon,
-			Group:    n.Group,
-		})
-		if err == nil {
-			return nil
-		}
-		lastErr = err
+func pushNotification(ctx context.Context, barkCli barkPusher, n sources.Notification) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return lastErr
+	err := barkCli.PushContext(ctx, bark.PushParams{
+		Title:    n.Title,
+		Subtitle: n.Subtitle,
+		Body:     n.Body,
+		URL:      n.URL,
+		Icon:     n.Icon,
+		Group:    n.Group,
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func waitContext(ctx context.Context, duration time.Duration) error {

@@ -4,7 +4,12 @@
 
 # Bark push service settings
 bark:
-  key: "your_bark_device_key_here"
+  device_keys:
+    - "your_primary_bark_device_key_here"
+    # - "your_second_bark_device_key_here"
+  # Legacy single-device form: key: "your_bark_device_key_here"
+  # Do not set key and device_keys at the same time.
+  is_archive: true  # Keep notifications in Bark's in-app history
 
   # End-to-end encryption (AES-CBC/ECB/GCM).
   # Barks generates a fresh random IV for every push and sends it with the request.
@@ -24,6 +29,7 @@ bark:
   #   algorithm: "AES128"
   #   mode: "GCM"
   #   key: "your_key_here"
+  # Every target device must use this same algorithm, mode, and key.
 
 # Notification sources
 sources:

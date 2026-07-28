@@ -7,10 +7,10 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -246,7 +246,7 @@ func TestEncryptionUsesRandomIVPerPush(t *testing.T) {
 func TestPushContextHonorsCancellation(t *testing.T) {
 	requestStarted := make(chan struct{})
 	client := &Client{
-		deviceKey: "test-device",
+		deviceKeys: []string{"test-device"},
 		httpCli: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 			close(requestStarted)
 			<-request.Context().Done()
@@ -277,6 +277,80 @@ func TestPushContextHonorsCancellation(t *testing.T) {
 	}
 }
 
+func TestPlainPushUsesArchiveConfig(t *testing.T) {
+	client, err := NewClient(config.BarkConfig{
+		Key:       "test-device",
+		IsArchive: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.httpCli = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.String() != pushURL {
+			t.Fatalf("request URL = %q, want %q", request.URL.String(), pushURL)
+		}
+		var payload map[string]interface{}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		if got := payload["device_key"]; got != "test-device" {
+			t.Fatalf("device_key = %v, want test-device", got)
+		}
+		if got := payload["isArchive"]; got != "1" {
+			t.Fatalf("isArchive = %v, want 1", got)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":200,"message":"success"}`)),
+			Header:     make(http.Header),
+		}, nil
+	})}
+
+	if err := client.PushContext(context.Background(), PushParams{Body: "test"}); err != nil {
+		t.Fatalf("PushContext: %v", err)
+	}
+}
+
+func TestPlainMultiDevicePushUsesDeviceKeys(t *testing.T) {
+	client, err := NewClient(config.BarkConfig{
+		DeviceKeys: []string{"device-one", "device-two"},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.httpCli = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		var payload pushRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		if payload.DeviceKey != "" {
+			t.Fatalf("device_key = %q, want empty", payload.DeviceKey)
+		}
+		if strings.Join(payload.DeviceKeys, ",") != "device-one,device-two" {
+			t.Fatalf("device_keys = %v", payload.DeviceKeys)
+		}
+		if payload.Body != "test" {
+			t.Fatalf("body = %q, want test", payload.Body)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(`{
+				"code": 200,
+				"message": "success",
+				"data": [
+					{"code": 200, "device_key": "device-one"},
+					{"code": 200, "device_key": "device-two"}
+				]
+			}`)),
+			Header: make(http.Header),
+		}, nil
+	})}
+
+	if err := client.PushContext(context.Background(), PushParams{Body: "test"}); err != nil {
+		t.Fatalf("PushContext: %v", err)
+	}
+}
+
 func TestEncryptedPushSendsRandomRawIV(t *testing.T) {
 	enc, err := setupEncryption(config.EncryptionConfig{
 		Algorithm: "AES128",
@@ -290,23 +364,32 @@ func TestEncryptedPushSendsRandomRawIV(t *testing.T) {
 
 	var ivs [][]byte
 	client := &Client{
-		deviceKey: "test-device",
-		enc:       enc,
+		deviceKeys: []string{"test-device"},
+		isArchive:  true,
+		enc:        enc,
 		httpCli: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-			body, readErr := io.ReadAll(request.Body)
-			if readErr != nil {
-				t.Fatalf("read request body: %v", readErr)
+			if request.URL.String() != pushURL {
+				t.Fatalf("request URL = %q, want %q", request.URL.String(), pushURL)
 			}
-			form, parseErr := url.ParseQuery(string(body))
-			if parseErr != nil {
-				t.Fatalf("parse request form: %v", parseErr)
+			if got := request.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json", got)
+			}
+			var payload pushRequest
+			if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+			if payload.DeviceKey != "test-device" {
+				t.Fatalf("device_key = %q, want test-device", payload.DeviceKey)
+			}
+			if payload.Body != "" || payload.IsArchive != "" {
+				t.Fatalf("encrypted request leaked plaintext fields: %+v", payload.PushParams)
 			}
 
-			iv := []byte(form.Get("iv"))
+			iv := []byte(payload.IV)
 			if len(iv) != 12 {
 				t.Fatalf("raw IV length = %d, want 12", len(iv))
 			}
-			combined, decodeErr := base64.StdEncoding.DecodeString(form.Get("ciphertext"))
+			combined, decodeErr := base64.StdEncoding.DecodeString(payload.Ciphertext)
 			if decodeErr != nil {
 				t.Fatalf("decode ciphertext: %v", decodeErr)
 			}
@@ -320,6 +403,9 @@ func TestEncryptedPushSendsRandomRawIV(t *testing.T) {
 			}
 			if !strings.Contains(string(plaintext), `"body":"test"`) {
 				t.Fatalf("decrypted payload = %s, want body=test", plaintext)
+			}
+			if !strings.Contains(string(plaintext), `"isArchive":"1"`) {
+				t.Fatalf("decrypted payload = %s, want isArchive=1", plaintext)
 			}
 			ivs = append(ivs, append([]byte(nil), iv...))
 
@@ -338,5 +424,105 @@ func TestEncryptedPushSendsRandomRawIV(t *testing.T) {
 	}
 	if bytes.Equal(ivs[0], ivs[1]) {
 		t.Fatal("consecutive encrypted pushes used the same IV")
+	}
+}
+
+func TestEncryptedBatchRetriesOnlyFailedDevices(t *testing.T) {
+	enc, err := setupEncryption(config.EncryptionConfig{
+		Algorithm: "AES128",
+		Mode:      "GCM",
+		Key:       "1111111111111111",
+	})
+	if err != nil {
+		t.Fatalf("setupEncryption: %v", err)
+	}
+
+	requests := 0
+	var firstCiphertext string
+	var firstIV string
+	client := &Client{
+		deviceKeys: []string{"device-one", "device-two", "device-three"},
+		enc:        enc,
+		httpCli: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			requests++
+			var payload pushRequest
+			if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode request body: %v", err)
+			}
+
+			switch requests {
+			case 1:
+				if strings.Join(payload.DeviceKeys, ",") != "device-one,device-two,device-three" {
+					t.Fatalf("first device_keys = %v", payload.DeviceKeys)
+				}
+				firstCiphertext = payload.Ciphertext
+				firstIV = payload.IV
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body: io.NopCloser(strings.NewReader(`{
+						"code": 200,
+						"message": "success",
+						"data": [
+							{"code": 200, "device_key": "device-one"},
+							{"code": 500, "message": "push failed", "device_key": "device-two"},
+							{"code": 200, "device_key": "device-three"}
+						]
+					}`)),
+					Header: make(http.Header),
+				}, nil
+			case 2:
+				if payload.DeviceKey != "device-two" || len(payload.DeviceKeys) != 0 {
+					t.Fatalf("retry targets: device_key=%q device_keys=%v", payload.DeviceKey, payload.DeviceKeys)
+				}
+				if payload.Ciphertext != firstCiphertext || payload.IV != firstIV {
+					t.Fatal("retry changed the encrypted notification")
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"message":"success"}`)),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				t.Fatalf("unexpected request %d", requests)
+				return nil, nil
+			}
+		})},
+	}
+
+	if err := client.PushContext(context.Background(), PushParams{Body: "test"}); err != nil {
+		t.Fatalf("PushContext: %v", err)
+	}
+	if requests != 2 {
+		t.Fatalf("requests = %d, want 2", requests)
+	}
+}
+
+func TestPushStopsAfterThreeAttemptsWithoutLeakingDeviceKey(t *testing.T) {
+	const deviceKey = "secret-device-key"
+	requests := 0
+	client := &Client{
+		deviceKeys: []string{deviceKey},
+		httpCli: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			requests++
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       io.NopCloser(strings.NewReader(`{"code":503,"message":"temporarily unavailable"}`)),
+				Header:     make(http.Header),
+			}, nil
+		})},
+	}
+
+	err := client.PushContext(context.Background(), PushParams{Body: "test"})
+	if err == nil {
+		t.Fatal("PushContext returned nil error")
+	}
+	if requests != maxPushAttempts {
+		t.Fatalf("requests = %d, want %d", requests, maxPushAttempts)
+	}
+	if !strings.Contains(err.Error(), "after 3 attempts") {
+		t.Fatalf("error = %q, want attempts", err)
+	}
+	if strings.Contains(err.Error(), deviceKey) {
+		t.Fatalf("error leaked device key: %v", err)
 	}
 }
