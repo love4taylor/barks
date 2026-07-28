@@ -328,8 +328,8 @@ loginctl enable-linger "$USER"
   keep their order on retry.
 - RSS entries are written to pending state before delivery and survive Bark
   failures, `304` responses, and daemon restarts.
-- Logs use RFC3339 timestamps, explicit levels, source names, and structured
-  `key=value` fields suitable for `journalctl` and text processing.
+- Logs use readable local timestamps, explicit levels, component labels, and
+  clearly separated context fields suitable for `journalctl`.
 - SIGINT and SIGTERM cancel source requests, Bark requests, proxy dialing,
   waits, and retries before shutdown completes.
 

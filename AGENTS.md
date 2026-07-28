@@ -243,9 +243,9 @@ config validation rather than silently changing the requested route.
 - Use descriptive names; avoid one-letter identifiers outside conventional
   short loops.
 - Wrap errors with operation context using `fmt.Errorf("operation: %w", err)`.
-- Use `internal/logging` for structured `log/slog` output. Put the source in
-  the `source` attribute and use stable key/value attributes instead of text
-  prefixes or interpolated details.
+- Use `internal/logging` for human-readable `log/slog` output. Pass the owning
+  component to the logging helper and use stable context attributes instead of
+  text prefixes or interpolated details.
 - Pass `context.Context` through blocking network and wait operations.
 - Keep comments focused on contracts or non-obvious reasoning.
 - Do not edit generated files, `vendor/`, or external dependency trees.
